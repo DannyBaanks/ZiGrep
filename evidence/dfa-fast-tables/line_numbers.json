@@ -1,0 +1,80 @@
+{
+ "<zgrep-new> -n -F kamikaze big.txt": {
+  "median_ms": 480.8,
+  "min_ms": 463.6,
+  "runs_ms": [
+   480.3,
+   480.1,
+   463.6,
+   504.0,
+   480.8,
+   490.2,
+   556.1
+  ]
+ },
+ "rg -n -F kamikaze big.txt": {
+  "median_ms": 692.4,
+  "min_ms": 651.5,
+  "runs_ms": [
+   679.9,
+   714.3,
+   713.3,
+   651.5,
+   672.5,
+   692.4,
+   721.3
+  ]
+ },
+ "env LC_ALL=C grep -n -F kamikaze big.txt": {
+  "median_ms": 920.9,
+  "min_ms": 903.5,
+  "runs_ms": [
+   974.9,
+   950.8,
+   920.3,
+   920.9,
+   916.4,
+   950.6,
+   903.5
+  ]
+ },
+ "<zgrep-new> -F kamikaze big.txt": {
+  "median_ms": 411.4,
+  "min_ms": 396.9,
+  "runs_ms": [
+   429.1,
+   427.0,
+   437.0,
+   411.4,
+   405.4,
+   396.9,
+   410.0
+  ]
+ },
+ "rg -F kamikaze big.txt": {
+  "median_ms": 457.0,
+  "min_ms": 442.0,
+  "runs_ms": [
+   444.2,
+   458.3,
+   474.6,
+   442.0,
+   457.0,
+   445.5,
+   482.6
+  ]
+ },
+ "<zgrep-new> -c -F kamikaze big.txt": {
+  "median_ms": 173.5,
+  "min_ms": 164.3,
+  "runs_ms": [
+   186.1,
+   173.5,
+   176.6,
+   190.8,
+   165.0,
+   164.3,
+   169.8
+  ]
+ }
+}

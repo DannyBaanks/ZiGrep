@@ -706,6 +706,17 @@ pub const Dfa = struct {
     /// "match anywhere" collapses the instant a match completes (it cannot
     /// say where it started), while "match from position p" runs anchored.
     trans_span: std.ArrayList(u32) = .empty,
+    /// The transitions the line scanner (`firstMatchingLineImpl`) may take
+    /// without looking at the byte or the target: `unknown` unless the
+    /// target is known, does not accept, no `\b` ends a match before the
+    /// byte, and the byte is none of `\n`, `\r`, NUL (the bytes that loop
+    /// treats specially in some mode). Filled lazily by that loop, so its
+    /// inner loop is one load and one compare per byte.
+    /// Without `\b` a state has 256 entries, one per byte. With `\b` the
+    /// answer also depends on whether the previous byte was a word byte
+    /// (`step` and `acceptWord` take `prev_word`), so a state has 512:
+    /// `[prev_word][byte]`. That is what `trans` cannot cache.
+    trans_fast: std.ArrayList(u32) = .empty,
     index: std.StringHashMapUnmanaged(u32) = .empty,
     init_bol: u32 = 0,
     init_mid: u32 = 0,
@@ -740,6 +751,7 @@ pub const Dfa = struct {
         self.states.deinit(self.gpa);
         self.trans.deinit(self.gpa);
         self.trans_span.deinit(self.gpa);
+        self.trans_fast.deinit(self.gpa);
         self.index.deinit(self.gpa);
         self.stack.deinit(self.gpa);
         self.work.deinit(self.gpa);
@@ -748,10 +760,16 @@ pub const Dfa = struct {
         self.gpa.destroy(self);
     }
 
+    /// Entries per state in `trans_fast`.
+    fn fastWidth(self: *const Dfa) usize {
+        return if (self.prog.has_wb) 512 else 256;
+    }
+
     fn reset(self: *Dfa) Allocator.Error!void {
         self.states.clearRetainingCapacity();
         self.trans.clearRetainingCapacity();
         self.trans_span.clearRetainingCapacity();
+        self.trans_fast.clearRetainingCapacity();
         self.index.clearRetainingCapacity();
         _ = self.arena.reset(.retain_capacity);
         self.flushes +%= 1;
@@ -759,6 +777,7 @@ pub const Dfa = struct {
         try self.states.append(self.gpa, .{ .nodes = &.{}, .accept_end = 0 });
         try self.trans.appendNTimes(self.gpa, 0, 256);
         try self.trans_span.appendNTimes(self.gpa, 0, 256);
+        try self.trans_fast.appendNTimes(self.gpa, unknown, self.fastWidth());
         self.seeds.clearRetainingCapacity();
         try self.seeds.append(self.gpa, self.prog.start);
         self.init_bol = try self.intern(try self.closure(true, false));
@@ -853,6 +872,7 @@ pub const Dfa = struct {
         });
         try self.trans.appendNTimes(self.gpa, unknown, 256);
         try self.trans_span.appendNTimes(self.gpa, unknown, 256);
+        try self.trans_fast.appendNTimes(self.gpa, unknown, self.fastWidth());
         try self.index.put(self.gpa, std.mem.sliceAsBytes(owned), id);
         return id;
     }
@@ -941,6 +961,125 @@ pub const Dfa = struct {
         // grep and rg select it).
         if (self.isAccepting(s)) return from;
         var prev_word = false; // a line start is a non-word byte
+        var ls = from;
+        var i = from;
+        if (!self.prog.has_wb) {
+            // Same loop without word boundaries, in two levels. The inner one
+            // follows `trans_fast` (one load, one compare per byte) until an
+            // entry it may not take; the outer one handles that byte exactly
+            // like the general loop below, then caches the transition when
+            // it is an ordinary one. No `acceptWord`/`isWordByte` per byte:
+            // the general loop cost ~76 instructions per byte, and this is
+            // the hot loop of every regex with no required literal.
+            var fast = self.trans_fast.items;
+            while (i < to) {
+                while (i < to) {
+                    const t = fast[@as(usize, s) * 256 + data[i]];
+                    if (t == unknown) break;
+                    s = t;
+                    i += 1;
+                }
+                if (i >= to) break;
+                const b = data[i];
+                if (stop_nul and b == 0) {
+                    nul_at.* = i;
+                    return null;
+                }
+                if (b == '\n') {
+                    if (try self.acceptEnd(s, false)) return ls;
+                    s = self.init_bol;
+                    i += 1;
+                    ls = i;
+                    continue;
+                }
+                if (crlf and b == '\r' and i + 1 < data.len and data[i + 1] == '\n') {
+                    if (try self.acceptEnd(s, false)) return ls;
+                }
+                var t = self.trans.items[@as(usize, s) * 256 + b];
+                if (t == unknown) {
+                    const gen = self.flushes;
+                    t = try self.step(s, b, true, false, false);
+                    fast = self.trans_fast.items;
+                    // A flush killed `s`: nothing to cache under it.
+                    if (self.flushes != gen) {
+                        if (self.states.items[t].accepting) return ls;
+                        s = t;
+                        i += 1;
+                        continue;
+                    }
+                }
+                if (self.states.items[t].accepting) return ls;
+                if (b != 0 and b != '\r') fast[@as(usize, s) * 256 + b] = t;
+                s = t;
+                i += 1;
+            }
+            if ((ls < to or from == to) and try self.acceptEnd(s, false)) return ls;
+            return null;
+        }
+        // With `\b`: the same two levels, keyed on (state, previous byte is
+        // a word byte, byte). `step` and `acceptWord` are pure in those three
+        // while the cache is not flushed; before this table the general loop
+        // ran `step` (an NFA walk) on every byte.
+        var fast = self.trans_fast.items;
+        while (i < to) {
+            while (i < to) {
+                const c = data[i];
+                const t = fast[@as(usize, s) * 512 + @as(usize, @intFromBool(prev_word)) * 256 + c];
+                if (t == unknown) break;
+                prev_word = isWordByte(c);
+                s = t;
+                i += 1;
+            }
+            if (i >= to) break;
+            const b = data[i];
+            if (stop_nul and b == 0) {
+                nul_at.* = i;
+                return null;
+            }
+            if (b == '\n') {
+                if (try self.acceptEnd(s, prev_word)) return ls;
+                s = self.init_bol;
+                prev_word = false;
+                i += 1;
+                ls = i;
+                continue;
+            }
+            if (crlf and b == '\r' and i + 1 < data.len and data[i + 1] == '\n') {
+                if (try self.acceptEnd(s, prev_word)) return ls;
+            }
+            if (try self.acceptWord(s, prev_word, isWordByte(b))) return ls;
+            const gen = self.flushes;
+            const t = try self.step(s, b, true, false, prev_word);
+            fast = self.trans_fast.items;
+            if (self.states.items[t].accepting) return ls;
+            if (self.flushes == gen and b != 0 and b != '\r')
+                fast[@as(usize, s) * 512 + @as(usize, @intFromBool(prev_word)) * 256 + b] = t;
+            prev_word = isWordByte(b);
+            s = t;
+            i += 1;
+        }
+        // `ls < to`: no phantom line after a trailing newline. `from == to`
+        // is different: the caller passed one EMPTY line on its own (the
+        // line-by-line path does), and `c*$` must match it like grep does.
+        if ((ls < to or from == to) and try self.acceptEnd(s, prev_word)) return ls;
+        return null;
+    }
+
+    /// The uncached loop the two above replace: `acceptWord` and, with
+    /// `\b`, `step` on every byte. Kept as the reference the tests compare
+    /// them against.
+    fn firstMatchingLineGeneral(
+        self: *Dfa,
+        comptime stop_nul: bool,
+        data: []const u8,
+        from: usize,
+        to: usize,
+        crlf: bool,
+        nul_at: *?usize,
+    ) Allocator.Error!?usize {
+        var s = self.init_bol;
+        if (self.isAccepting(s)) return from;
+        var prev_word = false;
         var ls = from;
         var i = from;
         while (i < to) {
@@ -1283,6 +1422,161 @@ test "regex: multiline buffer returns the first matching line start" {
     const data = "aaa\nxbbc\nzzz\nbc";
     try std.testing.expectEqual(@as(?usize, 4), d.firstMatchingLine(data, 0, data.len, false));
     try std.testing.expectEqual(@as(?usize, 13), d.firstMatchingLine(data, 9, data.len, false));
+}
+
+test "regex: firstMatchingLineOrNul stops at the first NUL" {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const L = Dfa.LineOrNul;
+    const mk = struct {
+        fn f(a: Allocator, pat: []const u8) !*Dfa {
+            return Dfa.create(std.heap.page_allocator, try compile(std.heap.page_allocator, try parse(a, pat, plain)));
+        }
+    }.f;
+    const fo = try mk(arena.allocator(), "fo+");
+    // NUL before the match (other line, same line): the NUL wins.
+    var d: []const u8 = "ab\x00x\nfoo\n";
+    try std.testing.expectEqual(@as(?L, .{ .pos = 2, .nul = true }), fo.firstMatchingLineOrNul(d, 0, d.len, false));
+    d = "zz\nxx\x00foo\n";
+    try std.testing.expectEqual(@as(?L, .{ .pos = 5, .nul = true }), fo.firstMatchingLineOrNul(d, 0, d.len, false));
+    // NUL after the match (later line, or later in the matching line: that
+    // rest is the caller's): the line start, no NUL.
+    d = "zz\nfoo\nq\x00\n";
+    try std.testing.expectEqual(@as(?L, .{ .pos = 3, .nul = false }), fo.firstMatchingLineOrNul(d, 0, d.len, false));
+    d = "foo\x00bar";
+    try std.testing.expectEqual(@as(?L, .{ .pos = 0, .nul = false }), fo.firstMatchingLineOrNul(d, 0, d.len, false));
+    // A NUL before `from` is not looked at.
+    d = "\x00\nfoo";
+    try std.testing.expectEqual(@as(?L, .{ .pos = 2, .nul = false }), fo.firstMatchingLineOrNul(d, 2, d.len, false));
+    // No NUL: same answer as firstMatchingLine, null included.
+    d = "aaa\nxfoo\nzzz";
+    try std.testing.expectEqual(@as(?L, .{ .pos = 4, .nul = false }), fo.firstMatchingLineOrNul(d, 0, d.len, false));
+    try std.testing.expectEqual(fo.firstMatchingLine(d, 0, d.len, false), fo.firstMatchingLineOrNul(d, 0, d.len, false).?.pos);
+    d = "aaa\nxfx\nzzz\n";
+    try std.testing.expectEqual(@as(?L, null), fo.firstMatchingLineOrNul(d, 0, d.len, false));
+    // Empty lines: `^$` on the empty line before a NUL; the NUL when the
+    // only empty line comes after it; an empty range on its own.
+    const empty = try mk(arena.allocator(), "^$");
+    d = "a\n\nb\x00\n";
+    try std.testing.expectEqual(@as(?L, .{ .pos = 2, .nul = false }), empty.firstMatchingLineOrNul(d, 0, d.len, false));
+    d = "a\x00\n\nb";
+    try std.testing.expectEqual(@as(?L, .{ .pos = 1, .nul = true }), empty.firstMatchingLineOrNul(d, 0, d.len, false));
+    try std.testing.expectEqual(@as(?L, .{ .pos = 3, .nul = false }), empty.firstMatchingLineOrNul(d, 3, 3, false));
+    // CRLF: `x$` accepts before the CR; a NUL before the CR (or on the next
+    // line before any match) is reported.
+    const xend = try mk(arena.allocator(), "x$");
+    d = "ab\r\nax\r\n\x00";
+    try std.testing.expectEqual(@as(?L, .{ .pos = 4, .nul = false }), xend.firstMatchingLineOrNul(d, 0, d.len, true));
+    d = "ab\r\nax\x00\r\n";
+    try std.testing.expectEqual(@as(?L, .{ .pos = 6, .nul = true }), xend.firstMatchingLineOrNul(d, 0, d.len, true));
+    d = "ab\r\n\x00ax\r\n";
+    try std.testing.expectEqual(@as(?L, .{ .pos = 4, .nul = true }), xend.firstMatchingLineOrNul(d, 0, d.len, true));
+    // Without --crlf the CR is an ordinary byte: no match, then the NUL.
+    d = "ax\r\n\x00";
+    try std.testing.expectEqual(@as(?L, .{ .pos = 4, .nul = true }), xend.firstMatchingLineOrNul(d, 0, d.len, false));
+}
+
+test "regex: cached line scanners agree with the uncached loop" {
+    // Random a/b/space/punct text with NUL and CR sprinkled in, patterns
+    // with and without `\b`, every mode; one Dfa for the cached scanners
+    // (so the tables carry over between calls) and a fresh one per call
+    // for the reference.
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pats = [_][]const u8{
+        "\\bab\\b", "\\Bb",       "a\\b",    "\\<ba",    "ab\\>", "\\b(a|b)+\\b ", "\\bx*$",
+        "^\\b",     "[ab]{3}\\B", "b\\b\\.", "(\\b|a)b", "a+",    "b[ .]a$",       "^$",
+    };
+    const alphabet = "aab b.\r\n\x00x";
+    var prng = std.Random.DefaultPrng.init(11);
+    const rnd = prng.random();
+    var buf: std.ArrayList(u8) = .empty;
+    for (pats) |pat| {
+        const prog = try compile(std.heap.page_allocator, try parse(a, pat, plain));
+        const d = try Dfa.create(std.heap.page_allocator, prog);
+        for (0..400) |_| {
+            buf.clearRetainingCapacity();
+            const len = rnd.intRangeAtMost(usize, 0, 80);
+            for (0..len) |_| try buf.append(a, alphabet[rnd.uintLessThan(usize, alphabet.len)]);
+            const data = buf.items;
+            const from = if (data.len == 0) 0 else rnd.uintLessThan(usize, data.len + 1);
+            const crlf = rnd.boolean();
+            const ref = try Dfa.create(std.heap.page_allocator, prog);
+            var n1: ?usize = null;
+            var n2: ?usize = null;
+            const want = try ref.firstMatchingLineGeneral(false, data, from, data.len, crlf, &n1);
+            try std.testing.expectEqual(want, try d.firstMatchingLineImpl(false, data, from, data.len, crlf, &n2));
+            n1 = null;
+            n2 = null;
+            const want_nul = try ref.firstMatchingLineGeneral(true, data, from, data.len, crlf, &n1);
+            const got_nul = try d.firstMatchingLineImpl(true, data, from, data.len, crlf, &n2);
+            try std.testing.expectEqual(want_nul, got_nul);
+            try std.testing.expectEqual(n1, n2);
+        }
+    }
+}
+
+test "regex: one Dfa serves every mode of the line scanner" {
+    // The per-thread Dfa is shared by the plain, NUL-stopping and --crlf
+    // scans, so a transition cached by one mode (on NUL or CR) must not
+    // skip a byte another mode has to look at.
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const L = Dfa.LineOrNul;
+    const d = try Dfa.create(std.heap.page_allocator, try compile(std.heap.page_allocator, try parse(a, "fo+|x$", plain)));
+    const nul: []const u8 = "zz\x00foo\n";
+    try std.testing.expectEqual(@as(?usize, 0), d.firstMatchingLine(nul, 0, nul.len, false));
+    try std.testing.expectEqual(@as(?usize, 0), d.firstMatchingLine(nul, 0, nul.len, false));
+    try std.testing.expectEqual(@as(?L, .{ .pos = 2, .nul = true }), d.firstMatchingLineOrNul(nul, 0, nul.len, false));
+    const cr: []const u8 = "ax\r\nb\n";
+    try std.testing.expectEqual(@as(?usize, null), d.firstMatchingLine(cr, 0, cr.len, false));
+    try std.testing.expectEqual(@as(?usize, null), d.firstMatchingLine(cr, 0, cr.len, false));
+    try std.testing.expectEqual(@as(?usize, 0), d.firstMatchingLine(cr, 0, cr.len, true));
+}
+
+test "regex: no-\\b line scanner survives state-cache flushes" {
+    // `[ab]*a[ab]{12}` needs ~2^13 DFA states, past `max_states`: the cache
+    // flushes mid-line many times, and `trans_fast` must never keep an
+    // entry under a dead state id. Reference: a line of a/b matches iff it
+    // has an `a` with at least 12 bytes after it.
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const d = try Dfa.create(std.heap.page_allocator, try compile(std.heap.page_allocator, try parse(a, "[ab]*a[ab]{12}", plain)));
+    var prng = std.Random.DefaultPrng.init(7);
+    const rnd = prng.random();
+    var buf: std.ArrayList(u8) = .empty;
+    var round: usize = 0;
+    while (round < 3000) : (round += 1) {
+        buf.clearRetainingCapacity();
+        var expect: ?usize = null;
+        const lines = rnd.intRangeAtMost(usize, 1, 8);
+        for (0..lines) |_| {
+            const ls = buf.items.len;
+            const len = rnd.intRangeAtMost(usize, 0, 18);
+            var first_a: ?usize = null;
+            for (0..len) |k| {
+                // Short lines (most shorter than 13 bytes, so most do not match)
+                // of random a/b: each walks its own chain of states.
+                const c: u8 = if (rnd.boolean()) 'a' else 'b';
+                if (c == 'a' and first_a == null) first_a = k;
+                try buf.append(a, c);
+            }
+            if (expect == null) {
+                if (first_a) |fa| {
+                    if (len - fa > 12) expect = ls;
+                }
+            }
+            try buf.append(a, '\n');
+        }
+        const got = d.firstMatchingLine(buf.items, 0, buf.items.len, false);
+        try std.testing.expectEqual(expect, got);
+        const got_nul = d.firstMatchingLineOrNul(buf.items, 0, buf.items.len, false);
+        try std.testing.expectEqual(expect, if (got_nul) |r| r.pos else null);
+    }
+    try std.testing.expect(d.flushes > 1);
 }
 
 test "regex: errors" {
