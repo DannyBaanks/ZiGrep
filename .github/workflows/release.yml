@@ -27,6 +27,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Official archive digest and provenance: .github/toolchains/zig-0.16.0.sha256
+      # and .github/toolchains/README.md; pre-extraction verification is still pending.
       - name: Setup Zig 0.16.0
         run: |
           curl -sSL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz | sudo tar -xJ -C /usr/local
