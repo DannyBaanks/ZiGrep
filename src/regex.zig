@@ -131,6 +131,7 @@ const Parser = struct {
 
     fn parseRepeat(self: *Parser) CompileError!*Node {
         var atom = try self.parseAtom();
+        var quantified = false;
         while (self.peek()) |c| {
             var mn: u32 = 0;
             var mx: u32 = inf;
@@ -167,6 +168,10 @@ const Parser = struct {
                 },
                 else => break,
             }
+            // A second postfix operator would add another recursive AST
+            // layer without crossing the parser's group-depth limit.
+            if (quantified) return fail("multiple repeat operators");
+            quantified = true;
             // lazy / possessive suffix has no effect on "does the line match"
             if (self.peek() == '?') self.i += 1;
             atom = try self.newNode(.{ .rep = .{ .child = atom, .min = mn, .max = mx } });
@@ -1391,6 +1396,9 @@ test "regex: repeats and alternation" {
     try std.testing.expect(!try testMatch("(ab){2}", "xabax", plain));
     try std.testing.expect(try testMatch("a{2,3}", "baab", plain));
     try std.testing.expect(!try testMatch("a{2,3}", "bab", plain));
+    // A trailing lazy marker remains valid; match preference is irrelevant
+    // because this engine only reports whether a line contains a match.
+    try std.testing.expect(try testMatch("a+?", "baab", plain));
     try std.testing.expect(try testMatch("fn\\s+\\w+\\(", "pub fn main() {", plain));
 }
 
@@ -1589,6 +1597,21 @@ test "regex: errors" {
     _ = try parse(arena.allocator(), "a\\bz", plain);
     try std.testing.expectError(error.BadRegex, parse(arena.allocator(), "(?<=x)a", plain));
     try std.testing.expectError(error.BadRegex, parse(arena.allocator(), "a)", plain));
+}
+
+test "regex: stacked repeat operators are rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const patterns = [_][]const u8{
+        "a**",
+        "a+{2}",
+        "a{0,1}{0,1}",
+        "a{1,2}?+",
+    };
+    for (patterns) |pattern| {
+        try std.testing.expectError(error.BadRegex, parse(arena.allocator(), pattern, plain));
+        try std.testing.expectEqualStrings("multiple repeat operators", last_error);
+    }
 }
 
 test "regex: word boundaries" {
