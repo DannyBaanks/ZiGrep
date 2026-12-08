@@ -269,6 +269,7 @@ pub const KamikazeContext = struct {
     io: std.Io,
     gpa: Allocator,
     pool: *WorkPool,
+    roots: *const vfs.RootSet,
     searcher: *const Searcher,
     filter: *const FilterEngine,
     nav_plan: nav.NavPlan = .{},
@@ -451,6 +452,7 @@ fn scanBatch(
                 ctx.searcher,
                 batch.dir_path,
                 slice,
+                ctx.roots,
                 ctx.show_path,
                 ctx.mode,
                 ctx.binary,
@@ -488,7 +490,7 @@ fn scanBatch(
         defer if (heap_path) |hp| ctx.gpa.free(hp);
 
         const before_len = local_out.items.len;
-        const res = scan.scanFile(
+        const res = scan.scanFileAnchored(
             ctx.io,
             ctx.gpa,
             ctx.searcher,
@@ -502,6 +504,7 @@ fn scanBatch(
             // Rebanada 2: en `auto` la primera lectura es la sonda. El estado
             // solo se pasa en ese modo; `sync`/`uring` no cambian ni un syscall.
             if (ctx.io_engine_mode == .auto) ctx.engine else null,
+            ctx.roots,
         );
         // El separador "--" es decoracion de TEXTO: en modo JSON no puede
         // salir, porque romperia el stream JSONL (cazado por el diferencial
@@ -658,6 +661,7 @@ fn tryQuickTreeScan(
     gpa: Allocator,
     searcher: *const Searcher,
     root: [:0]const u8,
+    roots: *const vfs.RootSet,
     filter_engine: *const FilterEngine,
     mode: Mode,
     binary: bool,
@@ -773,7 +777,7 @@ fn tryQuickTreeScan(
 
     for (files.items) |full_path| {
         const before_len = local_out.items.len;
-        const res = scan.scanFile(
+        const res = scan.scanFileAnchored(
             io,
             gpa,
             searcher,
@@ -785,6 +789,7 @@ fn tryQuickTreeScan(
             &local_out,
             scratch,
             null, // el camino ordenado (`--sort`) no tiene muestra de motor
+            roots,
         );
         if (context_mode and !scan_config.json) scan.insertGroupSeparator(&local_out, gpa, before_len);
 
@@ -814,6 +819,7 @@ fn tryQuickQuietProbe(
     gpa: Allocator,
     searcher: *const Searcher,
     root: [:0]const u8,
+    roots: *const vfs.RootSet,
     filter_engine: *const FilterEngine,
     binary: bool,
     scan_config: scan.ScanConfig,
@@ -847,7 +853,7 @@ fn tryQuickQuietProbe(
         };
         defer if (heap_path) |hp| gpa.free(hp);
 
-        const res = scan.scanFile(
+        const res = scan.scanFileAnchored(
             io,
             gpa,
             searcher,
@@ -859,6 +865,7 @@ fn tryQuickQuietProbe(
             &out,
             &scratch,
             null, // sonda temprana de -q: no decide el motor de la corrida
+            roots,
         );
         if (res.matched) return true;
         probed += 1;
@@ -872,13 +879,15 @@ fn quietProbeHit(
     gpa: Allocator,
     searcher: *const Searcher,
     roots: []const [:0]const u8,
+    scan_roots: *const vfs.RootSet,
     filter_engine: *const FilterEngine,
     binary: bool,
     scan_config: scan.ScanConfig,
     stats: *KamikazeStats,
 ) bool {
     for (roots) |root| {
-        if (tryQuickQuietProbe(io, gpa, searcher, root, filter_engine, binary, scan_config)) {
+        if (!scan_roots.containsDirectory(root)) continue;
+        if (tryQuickQuietProbe(io, gpa, searcher, root, scan_roots, filter_engine, binary, scan_config)) {
             stats.early_aborted = true;
             return true;
         }
@@ -914,13 +923,16 @@ pub fn runKamikazePipeline(
     max_depth: usize,
     max_filesize: usize,
 ) !bool {
+    var scan_roots = try vfs.RootSet.init(io, gpa, roots);
+    defer scan_roots.deinit();
+
     const probe_early = mode == .quiet and !scan_config.invert and nav_plan.len == 0;
 
     if (force_swarm) {
         // 0. Old flow, exactly: the ignore files are loaded up front and the
         //    quiet probe answers before any traversal happens.
         filter_engine.loadIgnoreFiles(io, roots);
-        if (probe_early and quietProbeHit(io, gpa, searcher, roots, filter_engine, binary, scan_config, stats)) {
+        if (probe_early and quietProbeHit(io, gpa, searcher, roots, &scan_roots, filter_engine, binary, scan_config, stats)) {
             return true;
         }
     } else {
@@ -933,7 +945,8 @@ pub fn runKamikazePipeline(
             filter_engine.loadIgnoreFiles(io, roots);
             if (vfs.stat(io, root, true)) |info| {
                 if (info.kind == .directory) {
-                    if (tryQuickTreeScan(io, gpa, searcher, root, filter_engine, mode, binary, show_path, scan_config, micro_max_bytes, stats, max_depth, max_filesize)) |matched| {
+                    if (!scan_roots.containsDirectory(root)) return error.OpenFailed;
+                    if (tryQuickTreeScan(io, gpa, searcher, root, &scan_roots, filter_engine, mode, binary, show_path, scan_config, micro_max_bytes, stats, max_depth, max_filesize)) |matched| {
                         stats.micro_path = true;
                         return matched;
                     }
@@ -944,7 +957,7 @@ pub fn runKamikazePipeline(
         //    `.dataignore` / `.gitignore` walk happens here, and the quiet
         //    probe now sees the same file set as the swarm.
         filter_engine.loadIgnoreFiles(io, roots);
-        if (probe_early and quietProbeHit(io, gpa, searcher, roots, filter_engine, binary, scan_config, stats)) {
+        if (probe_early and quietProbeHit(io, gpa, searcher, roots, &scan_roots, filter_engine, binary, scan_config, stats)) {
             return true;
         }
     }
@@ -960,6 +973,7 @@ pub fn runKamikazePipeline(
         .io = io,
         .gpa = gpa,
         .pool = &pool,
+        .roots = &scan_roots,
         .searcher = searcher,
         .filter = filter_engine,
         .nav_plan = nav_plan,
@@ -983,6 +997,7 @@ pub fn runKamikazePipeline(
     for (roots) |root| {
         if (vfs.stat(io, root, true)) |info| {
             if (info.kind == .directory) {
+                if (!scan_roots.containsDirectory(root)) return error.OpenFailed;
                 try pool.pushRoot(root, filter_engine.rootNode(root));
                 seeded_dirs += 1;
             } else if (info.kind == .file) {

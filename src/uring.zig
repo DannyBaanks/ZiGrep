@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const search = @import("search.zig");
 const scan = @import("scan.zig");
+const vfs = @import("vfs.zig");
 
 /// Maximum number of files dispatched in a single batched round.
 pub const BATCH_SIZE = 16;
@@ -57,6 +58,7 @@ const UnsupportedScanner = struct {
         searcher: *const search.Searcher,
         dir_path: []const u8,
         file_names: []const [:0]const u8,
+        roots: ?*const vfs.RootSet,
         show_path: bool,
         mode: scan.Mode,
         binary: bool,
@@ -69,6 +71,7 @@ const UnsupportedScanner = struct {
         _ = searcher;
         _ = dir_path;
         _ = file_names;
+        _ = roots;
         _ = show_path;
         _ = mode;
         _ = binary;

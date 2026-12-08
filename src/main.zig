@@ -475,6 +475,7 @@ const Slot = struct {
 const Ctx = struct {
     io: std.Io,
     files: []const [:0]const u8,
+    roots: *const vfs.RootSet,
     slots: []Slot,
     searcher: *const search.Searcher,
     mode: Mode,
@@ -544,7 +545,7 @@ fn scanOne(ctx: *Ctx, idx: usize, scratch: ?[]u8) void {
         return;
     }
 
-    const res = scan.scanFile(
+    const res = scan.scanFileAnchored(
         ctx.io,
         ctx.gpa,
         ctx.searcher,
@@ -556,6 +557,7 @@ fn scanOne(ctx: *Ctx, idx: usize, scratch: ?[]u8) void {
         &slot.buf,
         scratch,
         null, // el camino ordenado no participa en la muestra del motor
+        ctx.roots,
     );
     slot.done = true;
     slot.matched = res.matched;
@@ -2712,6 +2714,9 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     }
 
     // --- collect the file list (deterministic sorted walk with filter engine) -
+    var scan_roots = try vfs.RootSet.init(init.io, gpa, valid_operands.items);
+    defer scan_roots.deinit();
+
     var filter_engine = filter.FilterEngine.init(gpa);
     defer filter_engine.deinit();
 
@@ -2748,6 +2753,11 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             continue;
         };
         if (info.kind == .directory) {
+            if (!scan_roots.containsDirectory(op)) {
+                if (!opts.no_messages) std.debug.print("zgrep: {s}: changed before traversal\n", .{op});
+                had_error = true;
+                continue;
+            }
             walk.walk(init.io, arena, &.{op}, &files, &filter_engine, opts.nav_plan, opts.max_depth, opts.max_filesize) catch |err| {
                 if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, walkErrName(err) });
                 had_error = true;
@@ -2799,6 +2809,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     var ctx: Ctx = .{
         .io = init.io,
         .files = files.items,
+        .roots = &scan_roots,
         .slots = slots,
         .searcher = &searcher,
         .mode = opts.mode,

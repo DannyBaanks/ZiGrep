@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
+const linux = std.os.linux;
 
 pub const EntryKind = enum {
     file,
@@ -26,6 +27,175 @@ pub const Error = error{
     OpenFailed,
     ReadFailed,
 };
+
+/// Directory operands held open for the lifetime of a recursive scan.
+///
+/// Linux workers reopen queued path strings long after enumeration.  Keeping
+/// the operand directory open turns it into the authority for those later
+/// opens: every descendant is resolved from this fd, one component at a time,
+/// and no component may be a symlink.  Opening the operand itself still
+/// follows a symlink, preserving the established behaviour for an explicitly
+/// requested symlink to a directory.
+pub const RootSet = struct {
+    const Root = struct {
+        path: []const u8,
+        fd: i32,
+    };
+
+    pub const OpenResult = union(enum) {
+        fd: i32,
+        err: linux.E,
+    };
+
+    gpa: Allocator,
+    roots: std.ArrayList(Root) = .empty,
+
+    pub const InitError = Allocator.Error || error{OpenFailed};
+
+    pub fn init(io: std.Io, gpa: Allocator, paths: []const [:0]const u8) InitError!RootSet {
+        var self = RootSet{ .gpa = gpa };
+        errdefer self.deinit();
+
+        if (builtin.os.tag != .linux) return self;
+        for (paths) |path| {
+            const metadata = stat(io, path, true) orelse continue;
+            if (metadata.kind != .directory) continue;
+
+            const rc = linux.openat(linux.AT.FDCWD, path, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+            if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
+            const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
+            self.roots.append(gpa, .{ .path = path, .fd = fd }) catch |err| {
+                _ = linux.close(fd);
+                return err;
+            };
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *RootSet) void {
+        if (builtin.os.tag == .linux) {
+            for (self.roots.items) |root| _ = linux.close(root.fd);
+        }
+        self.roots.deinit(self.gpa);
+    }
+
+    /// Returns null only when `path` is not below a recursive directory
+    /// operand.  A matched path always returns fd/error, so a failed secure
+    /// open can never fall back to following the original pathname.
+    pub fn openFile(self: *const RootSet, path: [:0]const u8) ?OpenResult {
+        if (builtin.os.tag != .linux) return null;
+        const match = self.match(path) orelse return null;
+        return openBeneath(match.fd, match.relative, false);
+    }
+
+    pub fn containsDirectory(self: *const RootSet, path: []const u8) bool {
+        if (builtin.os.tag != .linux) return true;
+        for (self.roots.items) |root| {
+            if (std.mem.eql(u8, normalizedRoot(root.path), normalizedRoot(path))) return true;
+        }
+        return false;
+    }
+
+    const Match = struct {
+        fd: i32,
+        relative: []const u8,
+        root_len: usize,
+    };
+
+    fn match(self: *const RootSet, path: []const u8) ?Match {
+        var best: ?Match = null;
+        for (self.roots.items) |root| {
+            const relative = relativeToRoot(root.path, path) orelse continue;
+            const root_len = normalizedRoot(root.path).len;
+            if (best == null or root_len > best.?.root_len) {
+                best = .{ .fd = root.fd, .relative = relative, .root_len = root_len };
+            }
+        }
+        return best;
+    }
+};
+
+fn normalizedRoot(path: []const u8) []const u8 {
+    var end = path.len;
+    while (end > 1 and path[end - 1] == '/') end -= 1;
+    return path[0..end];
+}
+
+fn relativeToRoot(root_path: []const u8, path: []const u8) ?[]const u8 {
+    const root = normalizedRoot(root_path);
+    if (std.mem.eql(u8, root, ".")) {
+        if ((path.len > 0 and path[0] == '/') or std.mem.eql(u8, path, "..") or std.mem.startsWith(u8, path, "../")) return null;
+        return path;
+    }
+    if (std.mem.eql(u8, root, "/")) {
+        if (path.len == 0 or path[0] != '/') return null;
+        return if (path.len == 1) "." else path[1..];
+    }
+    if (std.mem.eql(u8, root, path)) return ".";
+    if (path.len <= root.len or !std.mem.startsWith(u8, path, root) or path[root.len] != '/') return null;
+    return path[root.len + 1 ..];
+}
+
+fn nextComponent(path: []const u8, cursor: *usize) ?[]const u8 {
+    while (cursor.* < path.len) {
+        while (cursor.* < path.len and path[cursor.*] == '/') cursor.* += 1;
+        if (cursor.* == path.len) return null;
+        const start = cursor.*;
+        while (cursor.* < path.len and path[cursor.*] != '/') cursor.* += 1;
+        const component = path[start..cursor.*];
+        if (std.mem.eql(u8, component, ".")) continue;
+        return component;
+    }
+    return null;
+}
+
+fn openBeneath(root_fd: i32, relative: []const u8, final_directory: bool) RootSet.OpenResult {
+    var cursor: usize = 0;
+    var current_fd = root_fd;
+    var current_owned = false;
+    var saw_component = false;
+
+    while (nextComponent(relative, &cursor)) |component| {
+        saw_component = true;
+        if (std.mem.eql(u8, component, "..")) {
+            if (current_owned) _ = linux.close(current_fd);
+            return .{ .err = .ACCES };
+        }
+
+        var lookahead = cursor;
+        const is_last = nextComponent(relative, &lookahead) == null;
+        if (component.len >= linux.PATH_MAX) {
+            if (current_owned) _ = linux.close(current_fd);
+            return .{ .err = .NAMETOOLONG };
+        }
+        var component_buf: [linux.PATH_MAX]u8 = undefined;
+        @memcpy(component_buf[0..component.len], component);
+        component_buf[component.len] = 0;
+        const component_z = component_buf[0..component.len :0];
+        const must_be_dir = !is_last or final_directory;
+        const rc = if (must_be_dir)
+            linux.openat(current_fd, component_z, .{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0)
+        else
+            linux.openat(current_fd, component_z, .{ .CLOEXEC = true, .NOFOLLOW = true }, 0);
+        const open_err = linux.errno(rc);
+        if (open_err != .SUCCESS) {
+            if (current_owned) _ = linux.close(current_fd);
+            return .{ .err = open_err };
+        }
+        const next_fd: i32 = @intCast(@as(isize, @bitCast(rc)));
+        if (current_owned) _ = linux.close(current_fd);
+        current_fd = next_fd;
+        current_owned = true;
+    }
+
+    if (!saw_component) {
+        const rc = linux.openat(root_fd, ".", .{ .DIRECTORY = final_directory, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+        const open_err = linux.errno(rc);
+        if (open_err != .SUCCESS) return .{ .err = open_err };
+        return .{ .fd = @intCast(@as(isize, @bitCast(rc))) };
+    }
+    return .{ .fd = current_fd };
+}
 
 fn normalizedDriveRoot(path: []const u8, buffer: *[5:0]u8) ?[:0]const u8 {
     if (builtin.os.tag != .windows or path.len != 3 or path[1] != ':' or (path[2] != '\\' and path[2] != '/')) {
@@ -217,6 +387,42 @@ test "vfs: native path joining" {
         const drive_relative = try joinPathSentinel(std.testing.allocator, "C:", "file.txt");
         defer std.testing.allocator.free(drive_relative);
         try std.testing.expectEqualStrings("C:file.txt", drive_relative);
+    }
+}
+
+test "vfs: anchored path matching stays below root" {
+    try std.testing.expectEqualStrings("child/file.txt", relativeToRoot("/tmp/root", "/tmp/root/child/file.txt").?);
+    try std.testing.expect(relativeToRoot("/tmp/root", "/tmp/root-sibling/file.txt") == null);
+    try std.testing.expect(relativeToRoot(".", "../outside.txt") == null);
+}
+
+test "vfs: anchored open accepts regular descendants and rejects parent traversal" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "inside.txt", .data = "inside" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try std.fmt.bufPrintZ(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    var roots = try RootSet.init(std.testing.io, std.testing.allocator, &.{root});
+    defer roots.deinit();
+
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const file = try std.fmt.bufPrintZ(&file_buf, "{s}/inside.txt", .{root});
+    const opened = roots.openFile(file).?;
+    switch (opened) {
+        .fd => |fd| _ = linux.close(fd),
+        .err => try std.testing.expect(false),
+    }
+
+    const escaped = openBeneath(roots.roots.items[0].fd, "../outside.txt", false);
+    switch (escaped) {
+        .fd => |fd| {
+            _ = linux.close(fd);
+            try std.testing.expect(false);
+        },
+        .err => |err| try std.testing.expectEqual(linux.E.ACCES, err),
     }
 }
 

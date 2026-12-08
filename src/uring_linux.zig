@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 const IoUring = linux.IoUring;
 const search = @import("search.zig");
 const scan = @import("scan.zig");
+const vfs = @import("vfs.zig");
 
 const kamikaze = @import("kamikaze.zig");
 const uring = @import("uring.zig");
@@ -43,6 +44,18 @@ pub fn isSupported() bool {
 /// Si el kernel los rechaza (anteriores a 6.0 / 5.19), se reintenta con 0:
 /// funcionar sin las flags es mejor que no funcionar.
 const ring_flags: u32 = linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_COOP_TASKRUN;
+
+fn openScanFile(roots: ?*const vfs.RootSet, path: [:0]const u8) ?i32 {
+    if (roots) |root_set| {
+        if (root_set.openFile(path)) |opened| return switch (opened) {
+            .fd => |fd| fd,
+            .err => null,
+        };
+    }
+    const rc = linux.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return @intCast(@as(isize, @bitCast(rc)));
+}
 
 pub const UringScanner = struct {
     ring: IoUring,
@@ -84,6 +97,7 @@ pub const UringScanner = struct {
         searcher: *const search.Searcher,
         dir_path: []const u8,
         file_names: []const [:0]const u8,
+        roots: ?*const vfs.RootSet,
         show_path: bool,
         mode: scan.Mode,
         binary: bool,
@@ -115,12 +129,10 @@ pub const UringScanner = struct {
             const full_p: [:0]const u8 = kamikaze.formatPathBuf(p_buf, dir_path, fname) orelse continue;
             self.path_slices[i] = full_p;
 
-            const rc = linux.openat(linux.AT.FDCWD, full_p, .{ .CLOEXEC = true }, 0);
-            const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
-            if (fd < 0) {
+            const fd = openScanFile(roots, full_p) orelse {
                 self.open_fds[i] = -1;
                 continue;
-            }
+            };
             self.open_fds[i] = fd;
 
             _ = self.ring.read(@intCast(i), fd, .{ .buffer = self.buffers[i][0..] }, 0) catch {
@@ -149,6 +161,7 @@ pub const UringScanner = struct {
             while (cqe_idx < n_copied) : (cqe_idx += 1) {
                 const slot_idx: usize = @intCast(cqes[cqe_idx].user_data);
                 const fd = self.open_fds[slot_idx];
+                const mtime_from: scan.MtimeFrom = if (fd >= 0) scan.mtimeFromFd(fd) else .none;
                 if (fd >= 0) {
                     _ = linux.close(fd);
                     self.open_fds[slot_idx] = -1;
@@ -169,7 +182,7 @@ pub const UringScanner = struct {
                     // cuenta UNA vez. Antes se sumaba el primer trozo del
                     // anillo y se descartaba el resto: --stats mentía a la baja
                     // justo en frío, que es donde se usa el uring.
-                    const fs = scan.scanFile(io, gpa, searcher, path, show_path, mode, binary, config, out, null, null);
+                    const fs = scan.scanFileAnchored(io, gpa, searcher, path, show_path, mode, binary, config, out, null, null, roots);
                     if (context_mode and !config.json) scan.insertGroupSeparator(out, gpa, before_len);
                     result.bytes_scanned += fs.bytes;
                     const is_hit = if (mode == .files_without_match) !fs.matched else fs.matched;
@@ -196,7 +209,7 @@ pub const UringScanner = struct {
                     fs.binary = ts.binary;
                 }
                 const fdata = self.buffers[slot_idx][0..n];
-                if (scan.finishFile(out, gpa, path, show_path, mode, fs, config, before_len, fdata, if (scan.bomFor(fdata, config) != null) .file_utf16 else .file, .path)) |e| fs.err = e;
+                if (scan.finishFile(out, gpa, path, show_path, mode, fs, config, before_len, fdata, if (scan.bomFor(fdata, config) != null) .file_utf16 else .file, mtime_from)) |e| fs.err = e;
                 if (context_mode and !config.json) scan.insertGroupSeparator(out, gpa, before_len);
 
                 const is_hit = if (mode == .files_without_match) !fs.matched else fs.matched;
@@ -235,6 +248,7 @@ test "io_uring UringScanner lifecycle and batch read" {
         &searcher,
         "src",
         &names,
+        null,
         true,
         .lines,
         false,

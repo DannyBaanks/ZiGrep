@@ -19,6 +19,7 @@ const out_json = @import("out_json.zig");
 const platform = @import("platform.zig");
 const search = @import("search.zig");
 const io_engine = @import("io_engine.zig");
+const vfs = @import("vfs.zig");
 
 pub const Mode = enum {
     /// `path:line:text`
@@ -1131,8 +1132,28 @@ pub fn scanFile(
     scratch: ?[]u8,
     probe_state: ?*io_engine.State,
 ) FileScan {
+    return scanFileAnchored(io, gpa, searcher, path, show_path, mode, binary, config, out, scratch, probe_state, null);
+}
+
+/// Scans `path`, resolving descendants of recursive operands from the stable
+/// directory descriptors in `roots`.  Paths which are explicit file operands
+/// retain the regular `scanFile` open semantics.
+pub fn scanFileAnchored(
+    io: std.Io,
+    gpa: Allocator,
+    searcher: *const Searcher,
+    path: [:0]const u8,
+    show_path: bool,
+    mode: Mode,
+    binary: bool,
+    config: ScanConfig,
+    out: *std.ArrayList(u8),
+    scratch: ?[]u8,
+    probe_state: ?*io_engine.State,
+    roots: ?*const vfs.RootSet,
+) FileScan {
     if (builtin.os.tag == .linux) {
-        return scanFileLinux(gpa, searcher, path, show_path, mode, binary, config, out, scratch, probe_state);
+        return scanFileLinux(gpa, searcher, path, show_path, mode, binary, config, out, scratch, probe_state, roots);
     }
     return scanFilePortable(io, gpa, searcher, path, show_path, mode, binary, config, out, scratch, probe_state);
 }
@@ -1266,17 +1287,35 @@ fn scanFileLinux(
     out: *std.ArrayList(u8),
     scratch: ?[]u8,
     probe_state: ?*io_engine.State,
+    roots: ?*const vfs.RootSet,
 ) FileScan {
     var res: FileScan = .{};
     const prov_start = out.items.len;
 
-    const rc = linux.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true }, 0);
-    const open_err = linux.errno(rc);
-    if (open_err != .SUCCESS) {
-        res.err = open_err;
-        return res;
-    }
-    const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
+    const fd: i32 = if (roots) |root_set| blk: {
+        if (root_set.openFile(path)) |opened| switch (opened) {
+            .fd => |opened_fd| break :blk opened_fd,
+            .err => |open_err| {
+                res.err = open_err;
+                return res;
+            },
+        };
+        const rc = linux.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true }, 0);
+        const open_err = linux.errno(rc);
+        if (open_err != .SUCCESS) {
+            res.err = open_err;
+            return res;
+        }
+        break :blk @intCast(@as(isize, @bitCast(rc)));
+    } else blk: {
+        const rc = linux.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true }, 0);
+        const open_err = linux.errno(rc);
+        if (open_err != .SUCCESS) {
+            res.err = open_err;
+            return res;
+        }
+        break :blk @intCast(@as(isize, @bitCast(rc)));
+    };
     defer _ = linux.close(fd);
 
     // Fast-path: read directly into scratch buffer if provided (no lseek, no heap alloc, no mutex).
@@ -1475,6 +1514,12 @@ fn mtimeNs(from: MtimeFrom, path: [:0]const u8) ?i128 {
             return @as(i128, sx.mtime.sec) * std.time.ns_per_s + sx.mtime.nsec;
         },
     }
+}
+
+/// Captures descriptor metadata before an asynchronous scanner closes its fd,
+/// so provenance never re-resolves a mutable pathname after reading bytes.
+pub fn mtimeFromFd(fd: i32) MtimeFrom {
+    return if (mtimeNs(.{ .fd = fd }, "")) |value| .{ .value = value } else .none;
 }
 
 /// End of one file: the once-per-file events (`-c`/`-l`/`-L`), then, with
@@ -1858,6 +1903,20 @@ test "scanFile: files-without-match (-L)" {
     defer out.deinit(gpa);
     const searcher = Searcher.init("non_existent_token_xyz", .auto);
     const res = scanFile(std.testing.io, gpa, &searcher, "src/root.zig", false, .files_without_match, false, .{ .show_line_no = true,}, &out, null, null);
+    try std.testing.expect(!res.matched);
+    try std.testing.expectEqualStrings("src/root.zig\n", out.items);
+}
+
+test "scanFileAnchored: regular descendant preserves scan output" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var roots = try vfs.RootSet.init(std.testing.io, gpa, &.{"src"});
+    defer roots.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const searcher = Searcher.init("non_existent_token_xyz", .auto);
+    const res = scanFileAnchored(std.testing.io, gpa, &searcher, "src/root.zig", false, .files_without_match, false, .{ .show_line_no = true }, &out, null, null, &roots);
+    try std.testing.expect(res.err == null);
     try std.testing.expect(!res.matched);
     try std.testing.expectEqualStrings("src/root.zig\n", out.items);
 }
