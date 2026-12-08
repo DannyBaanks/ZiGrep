@@ -20,6 +20,7 @@ pub const Error = error{
 pub const Item = struct {
     path: [:0]const u8,
     kind: vfs.EntryKind,
+    policy: vfs.OpenPolicy,
 
     pub fn lessThan(_: void, a: Item, b: Item) bool {
         return std.mem.order(u8, a.path, b.path) == .lt;
@@ -40,6 +41,7 @@ pub fn walk(
     gpa: Allocator,
     roots: []const [:0]const u8,
     out: *std.ArrayList([:0]const u8),
+    open_policies: ?*std.ArrayList(vfs.OpenPolicy),
     filter_engine: ?*const FilterEngine,
     nav_plan: ?NavPlan,
     max_depth: usize,
@@ -47,7 +49,23 @@ pub fn walk(
 ) Error!void {
     for (roots) |root| {
         const ign = if (filter_engine) |fe| fe.rootNode(root) else null;
-        try walkOne(io, gpa, root, out, 0, filter_engine, ign, nav_plan, max_depth, max_filesize);
+        try walkOne(io, gpa, root, null, out, open_policies, 0, filter_engine, ign, nav_plan, max_depth, max_filesize);
+    }
+}
+
+fn appendFile(
+    gpa: Allocator,
+    out: *std.ArrayList([:0]const u8),
+    open_policies: ?*std.ArrayList(vfs.OpenPolicy),
+    path: [:0]const u8,
+    policy: vfs.OpenPolicy,
+) Error!void {
+    try out.append(gpa, path);
+    if (open_policies) |policies| {
+        policies.append(gpa, policy) catch |err| {
+            _ = out.pop();
+            return err;
+        };
     }
 }
 
@@ -55,7 +73,9 @@ fn walkOne(
     io: std.Io,
     gpa: Allocator,
     dir: [:0]const u8,
+    queued_policy: ?vfs.OpenPolicy,
     out: *std.ArrayList([:0]const u8),
+    open_policies: ?*std.ArrayList(vfs.OpenPolicy),
     depth: usize,
     filter_engine: ?*const FilterEngine,
     parent_ign: ?*const filter.IgnoreNode,
@@ -65,14 +85,21 @@ fn walkOne(
 ) Error!void {
     if (depth > walk_max_depth) return error.TooDeep;
 
-    const metadata = vfs.stat(io, dir, true) orelse return error.OpenFailed;
-    if (metadata.kind == .file) {
-        try out.append(gpa, dir);
-        return;
-    }
-    if (metadata.kind != .directory) return;
+    const policy = queued_policy orelse blk: {
+        const metadata = vfs.stat(io, dir, true) orelse return error.OpenFailed;
+        const root_policy: vfs.OpenPolicy = .{
+            .expected_identity = metadata.identity,
+            .follow_final_symlink = true,
+        };
+        if (metadata.kind == .file) {
+            try appendFile(gpa, out, open_policies, dir, root_policy);
+            return;
+        }
+        if (metadata.kind != .directory) return;
+        break :blk root_policy;
+    };
 
-    var stream = try vfs.DirStream.open(io, dir);
+    var stream = try vfs.DirStream.openWithPolicy(io, dir, policy);
     defer stream.close();
 
     // A root's chain already holds its own ignore files.
@@ -88,13 +115,15 @@ fn walkOne(
     while (true) {
         const maybe_entry = stream.next() catch return error.ReadFailed;
         const entry = maybe_entry orelse break;
-        var kind = entry.kind;
-        if (kind == .unknown) {
-            const child = try vfs.joinPathSentinel(gpa, dir, entry.name);
-            const child_meta = vfs.stat(io, child, false);
-            gpa.free(child);
-            kind = if (child_meta) |info| info.kind else .other;
-        }
+        // Capture type, size and identity relative to the directory descriptor
+        // that produced this name. Re-resolving `dir/name` here would recreate
+        // the parent-path race the queued identity is intended to close.
+        const child_meta = stream.statEntry(entry.name, false) orelse continue;
+        const kind = child_meta.kind;
+        const child_policy: vfs.OpenPolicy = .{
+            .expected_identity = child_meta.identity,
+            .follow_final_symlink = false,
+        };
 
         if (kind == .directory) {
             if (!recurse_subdirs) continue;
@@ -107,20 +136,13 @@ fn walkOne(
             if (filter_engine) |fe| {
                 if (fe.isFileExcludedAt(ign, dir, entry.name)) continue;
             }
-            if (max_filesize > 0) {
-                const child = try vfs.joinPathSentinel(gpa, dir, entry.name);
-                defer gpa.free(child);
-                const meta = vfs.statFile(io, child, .{ .follow_symlinks = false }) catch null;
-                if (meta) |m| {
-                    if (m.size > max_filesize) continue;
-                }
-            }
+            if (max_filesize > 0 and child_meta.size > max_filesize) continue;
         } else {
             continue;
         }
 
         const child = try vfs.joinPathSentinel(gpa, dir, entry.name);
-        try items.append(gpa, .{ .path = child, .kind = kind });
+        try items.append(gpa, .{ .path = child, .kind = kind, .policy = child_policy });
     }
 
     if (filter_engine) |fe| {
@@ -145,9 +167,9 @@ fn walkOne(
                 gpa.free(item.path);
                 continue;
             }
-            try walkOne(io, gpa, item.path, out, depth + 1, filter_engine, ign, nav_plan, max_depth, max_filesize);
+            try walkOne(io, gpa, item.path, item.policy, out, open_policies, depth + 1, filter_engine, ign, nav_plan, max_depth, max_filesize);
         } else {
-            try out.append(gpa, item.path);
+            try appendFile(gpa, out, open_policies, item.path, item.policy);
         }
     }
 }

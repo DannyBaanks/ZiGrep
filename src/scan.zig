@@ -19,6 +19,7 @@ const out_json = @import("out_json.zig");
 const platform = @import("platform.zig");
 const search = @import("search.zig");
 const io_engine = @import("io_engine.zig");
+const vfs = @import("vfs.zig");
 
 pub const Mode = enum {
     /// `path:line:text`
@@ -1126,10 +1127,30 @@ pub fn scanFile(
     scratch: ?[]u8,
     probe_state: ?*io_engine.State,
 ) FileScan {
+    return scanFileVerified(io, gpa, searcher, path, .{}, show_path, mode, binary, config, out, scratch, probe_state);
+}
+
+/// Scans a queued file only if its eventual open resolves to the object that
+/// traversal observed. Explicit operands use the default policy above;
+/// traversed descendants supply a descriptor-relative identity.
+pub fn scanFileVerified(
+    io: std.Io,
+    gpa: Allocator,
+    searcher: *const Searcher,
+    path: [:0]const u8,
+    open_policy: vfs.OpenPolicy,
+    show_path: bool,
+    mode: Mode,
+    binary: bool,
+    config: ScanConfig,
+    out: *std.ArrayList(u8),
+    scratch: ?[]u8,
+    probe_state: ?*io_engine.State,
+) FileScan {
     if (builtin.os.tag == .linux) {
-        return scanFileLinux(gpa, searcher, path, show_path, mode, binary, config, out, scratch, probe_state);
+        return scanFileLinux(gpa, searcher, path, open_policy, show_path, mode, binary, config, out, scratch, probe_state);
     }
-    return scanFilePortable(io, gpa, searcher, path, show_path, mode, binary, config, out, scratch, probe_state);
+    return scanFilePortable(io, gpa, searcher, path, open_policy, show_path, mode, binary, config, out, scratch, probe_state);
 }
 
 fn scanFilePortable(
@@ -1137,6 +1158,7 @@ fn scanFilePortable(
     gpa: Allocator,
     searcher: *const Searcher,
     path: [:0]const u8,
+    open_policy: vfs.OpenPolicy,
     show_path: bool,
     mode: Mode,
     binary: bool,
@@ -1150,6 +1172,13 @@ fn scanFilePortable(
     _ = probe_state;
     var res: FileScan = .{};
     const prov_start = out.items.len;
+    // A non-Linux host never produces FileIdentity values. Refuse an
+    // unexpected policy instead of silently reopening an object we cannot
+    // prove is the queued one.
+    if (open_policy.expected_identity != null) {
+        res.err = .ACCES;
+        return res;
+    }
     const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
         res.err = mapIoError(err);
         return res;
@@ -1244,6 +1273,7 @@ fn scanFileLinux(
     gpa: Allocator,
     searcher: *const Searcher,
     path: [:0]const u8,
+    open_policy: vfs.OpenPolicy,
     show_path: bool,
     mode: Mode,
     binary: bool,
@@ -1255,13 +1285,21 @@ fn scanFileLinux(
     var res: FileScan = .{};
     const prov_start = out.items.len;
 
-    const rc = linux.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true }, 0);
+    const rc = linux.openat(linux.AT.FDCWD, path, .{
+        .CLOEXEC = true,
+        .NOFOLLOW = open_policy.expected_identity != null and !open_policy.follow_final_symlink,
+    }, 0);
     const open_err = linux.errno(rc);
     if (open_err != .SUCCESS) {
         res.err = open_err;
         return res;
     }
     const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
+    if (!vfs.openedIdentityMatches(fd, open_policy)) {
+        _ = linux.close(fd);
+        res.err = .ACCES;
+        return res;
+    }
     defer _ = linux.close(fd);
 
     // Fast-path: read directly into scratch buffer if provided (no lseek, no heap alloc, no mutex).
@@ -1830,6 +1868,33 @@ test "scanFile: files-without-match (-L)" {
     const res = scanFile(std.testing.io, gpa, &searcher, "src/root.zig", false, .files_without_match, false, .{ .show_line_no = true,}, &out, null, null);
     try std.testing.expect(!res.matched);
     try std.testing.expectEqualStrings("src/root.zig\n", out.items);
+}
+
+test "scanFile: queued file identity gates reads" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const gpa = std.testing.allocator;
+    const metadata = vfs.stat(std.testing.io, "src/root.zig", false) orelse return error.SkipZigTest;
+    const identity = metadata.identity orelse return error.SkipZigTest;
+    const searcher = Searcher.init("Module root", .auto);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    const accepted = scanFileVerified(std.testing.io, gpa, &searcher, "src/root.zig", .{
+        .expected_identity = identity,
+        .follow_final_symlink = false,
+    }, false, .quiet, false, .{}, &out, null, null);
+    try std.testing.expect(accepted.err == null);
+    try std.testing.expect(accepted.matched);
+
+    var wrong_identity = identity;
+    wrong_identity.inode +%= 1;
+    const rejected = scanFileVerified(std.testing.io, gpa, &searcher, "src/root.zig", .{
+        .expected_identity = wrong_identity,
+        .follow_final_symlink = false,
+    }, false, .quiet, false, .{}, &out, null, null);
+    try std.testing.expectEqual(linux.E.ACCES, rejected.err.?);
+    try std.testing.expectEqual(@as(usize, 0), rejected.bytes);
 }
 
 test "scanFile: large files remain searchable through owned reads" {
