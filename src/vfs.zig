@@ -141,6 +141,56 @@ pub const DirStream = struct {
     }
 };
 
+/// A retained directory handle used to keep traversal descriptor-relative.
+/// Targets and descendants are opened through `openChild`, which refuses to
+/// follow their final path component.
+pub const AnchoredDir = struct {
+    io: std.Io,
+    dir: std.Io.Dir,
+    closed: bool = false,
+
+    /// Opens a user-selected traversal root. Descendants still use
+    /// `openChild`, so they cannot escape this resolved directory handle.
+    pub fn openFollow(io: std.Io, path: []const u8) Error!AnchoredDir {
+        var root_buffer: [5:0]u8 = undefined;
+        const open_path = normalizedDriveRoot(path, &root_buffer) orelse path;
+        const dir = std.Io.Dir.cwd().openDir(io, open_path, .{
+            .iterate = true,
+        }) catch return error.OpenFailed;
+        return .{ .io = io, .dir = dir };
+    }
+
+    pub fn close(self: *AnchoredDir) void {
+        if (self.closed) return;
+        self.dir.close(self.io);
+        self.closed = true;
+    }
+
+    pub fn iterator(self: *const AnchoredDir) std.Io.Dir.Iterator {
+        return std.Io.Dir.iterateAssumeFirstIteration(self.dir);
+    }
+
+    pub fn openChild(self: *const AnchoredDir, name: []const u8) Error!AnchoredDir {
+        const dir = self.dir.openDir(self.io, name, .{
+            .iterate = true,
+            .no_follow = true,
+        }) catch return error.OpenFailed;
+        return .{ .io = self.io, .dir = dir };
+    }
+
+    pub fn deleteFile(self: *const AnchoredDir, name: []const u8) !void {
+        try self.dir.deleteFile(self.io, name);
+    }
+
+    pub fn deleteDir(self: *const AnchoredDir, name: []const u8) !void {
+        try self.dir.deleteDir(self.io, name);
+    }
+
+    pub fn statFile(self: *const AnchoredDir, name: []const u8) !std.Io.File.Stat {
+        return self.dir.statFile(self.io, name, .{ .follow_symlinks = false });
+    }
+};
+
 pub fn stat(io: std.Io, path: []const u8, follow_symlinks: bool) ?Metadata {
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
