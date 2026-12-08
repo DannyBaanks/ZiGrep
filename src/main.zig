@@ -668,13 +668,31 @@ pub const ExecArgv = struct {
 
 /// Splits an `--exec` template into argv:
 ///   * whitespace separates arguments (no quoting: use `sh -c '...'` for that)
-///   * `{}` anywhere inside an argument is replaced by the file path, which is
-///     what makes `python3 main.py {}` work (find only allows `{}` alone)
+///   * `{}` inside a non-program argument is replaced by the file path, which
+///     is what makes `python3 main.py {}` work (find only allows `{}` alone)
 ///   * if no `{}` appears at all, the path is appended (find -exec style)
 ///   * a relative path beginning with `-` gets a native current-directory
 ///     prefix when it would begin an argument, so the child cannot parse the
 ///     file name as one of its options
-pub fn expandExecArgv(gpa: Allocator, template: []const u8, path: []const u8) Allocator.Error!ExecArgv {
+/// The first token must explicitly name the program: a missing token or a `{}`
+/// in that token would let the matched path become the executable.
+fn commandTemplateHasProgram(template: []const u8) bool {
+    var has_non_whitespace = false;
+    for (template) |c| {
+        if (!std.ascii.isWhitespace(c)) {
+            has_non_whitespace = true;
+            break;
+        }
+    }
+    if (!has_non_whitespace) return false;
+
+    var it = std.mem.tokenizeAny(u8, template, " \t");
+    const program = it.next() orelse return false;
+    return std.mem.indexOf(u8, program, "{}") == null;
+}
+
+pub fn expandExecArgv(gpa: Allocator, template: []const u8, path: []const u8) Allocator.Error!?ExecArgv {
+    if (!commandTemplateHasProgram(template)) return null;
     var argv = ExecArgv{};
     var replaced = false;
     const operand_prefix: []const u8 = if (path.len > 0 and path[0] == '-')
@@ -744,10 +762,14 @@ fn runExecAll(
         // in registers, which made the last argument (the appended path) read
         // as empty inside the child.
         var argv_buf: [max_exec_args][]const u8 = undefined;
-        const argv = expandExecArgv(gpa, template, path) catch {
+        const argv_opt = expandExecArgv(gpa, template, path) catch {
             if (!no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ path, eName(.NOMEM) });
             ok = false;
             continue;
+        };
+        const argv = argv_opt orelse {
+            if (!no_messages) std.debug.print("zgrep: --exec must name a command before any path placeholder\n", .{});
+            return false;
         };
         @memcpy(argv_buf[0..argv.len], argv.items[0..argv.len]);
         if (runExecCmd(io, argv_buf[0..argv.len])) |code| {
@@ -834,7 +856,7 @@ fn loadExcludeFrom(io: std.Io, arena: Allocator, filter_engine: *filter.FilterEn
 /// Runs the `--pre` command for `path` and returns its stdout, or null when
 /// the command failed (the file is then skipped, like rg).
 fn runPre(gpa: Allocator, io: std.Io, allocator: Allocator, template: []const u8, path: []const u8) ?[]const u8 {
-    const argv = expandExecArgv(allocator, template, path) catch return null;
+    const argv = (expandExecArgv(allocator, template, path) catch return null) orelse return null;
     var child = std.process.spawn(io, .{
         .argv = argv.slice(),
         .stdin = .ignore,
@@ -1867,6 +1889,14 @@ pub fn parseArgs(allocator: Allocator, args: []const [:0]const u8, opts: *Option
     // ripgrep and GNU grep agreed on an empty output and zgrep printed 21
     // count rows).
     if (opts.quiet) opts.mode = .quiet;
+    // A matched path is data, never the executable. Reject empty templates and
+    // templates that substitute the path into argv[0] before scanning starts.
+    if (opts.exec_cmd) |template| {
+        if (!commandTemplateHasProgram(template)) {
+            opts.fail = .{ .what = "--exec must name a command before any path placeholder", .arg = "--exec" };
+            return error.Usage;
+        }
+    }
     // `--json` promises stdout carries ONLY zgrep/1 events. `--exec` hands the
     // child our stdout, so the two cannot be honoured together: refuse instead
     // of mixing free text into the event stream (contract.md §8).
@@ -3252,7 +3282,7 @@ test "parseArgs: -k, --kamikaze, --dataflow, --exclude-dir, --no-hidden" {
 test "expandExecArgv: {} substitution and find -exec appending" {
     const gpa = std.testing.allocator;
     {
-        const argv = try expandExecArgv(gpa, "echo {}", "a.txt");
+        const argv = (try expandExecArgv(gpa, "echo {}", "a.txt")).?;
         try std.testing.expectEqual(@as(usize, 2), argv.len);
         try std.testing.expectEqualStrings("echo", argv.items[0]);
         try std.testing.expectEqualStrings("a.txt", argv.items[1]);
@@ -3262,17 +3292,22 @@ test "expandExecArgv: {} substitution and find -exec appending" {
         // no {}: the path is appended, like find -exec
         // sin {}: el path se ANADE al final (regresion: devolvia slice al
         // stack y llegaba vacio)
-        const argv = try expandExecArgv(gpa, "wc -l", "b.txt");
+        const argv = (try expandExecArgv(gpa, "wc -l", "b.txt")).?;
         try std.testing.expectEqual(@as(usize, 3), argv.len);
         try std.testing.expectEqualStrings("b.txt", argv.items[2]);
     }
     {
         // repeated spaces must not create empty arguments
-        const argv = try expandExecArgv(gpa, "cmd   arg   {}", "c.txt");
+        const argv = (try expandExecArgv(gpa, "cmd   arg   {}", "c.txt")).?;
         try std.testing.expectEqual(@as(usize, 3), argv.len);
         try std.testing.expectEqualStrings("c.txt", argv.items[2]);
         gpa.free(argv.items[2]);
     }
+    // The matched path must never be promoted into argv[0].
+    try std.testing.expect((try expandExecArgv(gpa, "", "./matched-file")) == null);
+    try std.testing.expect((try expandExecArgv(gpa, " \t\r\n", "./matched-file")) == null);
+    try std.testing.expect((try expandExecArgv(gpa, "{} --flag", "./matched-file")) == null);
+    try std.testing.expect((try expandExecArgv(gpa, "./{}", "matched-file")) == null);
 }
 
 test "expandExecArgv: leading-dash paths stay child operands" {
@@ -3280,19 +3315,19 @@ test "expandExecArgv: leading-dash paths stay child operands" {
     const safe_help = if (builtin.os.tag == .windows) ".\\--help" else "./--help";
     const safe_output = if (builtin.os.tag == .windows) ".\\-o" else "./-o";
     {
-        const argv = try expandExecArgv(gpa, "tool {}", "--help");
+        const argv = (try expandExecArgv(gpa, "tool {}", "--help")).?;
         defer gpa.free(argv.items[1]);
         try std.testing.expectEqual(@as(usize, 2), argv.len);
         try std.testing.expectEqualStrings(safe_help, argv.items[1]);
     }
     {
-        const argv = try expandExecArgv(gpa, "tool", "-o");
+        const argv = (try expandExecArgv(gpa, "tool", "-o")).?;
         defer gpa.free(argv.items[1]);
         try std.testing.expectEqual(@as(usize, 2), argv.len);
         try std.testing.expectEqualStrings(safe_output, argv.items[1]);
     }
     {
-        const argv = try expandExecArgv(gpa, "tool --input={}", "--help");
+        const argv = (try expandExecArgv(gpa, "tool --input={}", "--help")).?;
         defer gpa.free(argv.items[1]);
         try std.testing.expectEqualStrings("--input=--help", argv.items[1]);
     }
@@ -3323,6 +3358,32 @@ test "parseArgs: --exec, --execute, -X" {
     {
         var o: Options = .{};
         const a = [_][:0]const u8{ "zgrep", "--exec" };
+        try std.testing.expectError(error.Usage, parseArgs(alloc, &a, &o));
+    }
+    // Every spelling rejects a missing program before any search can start.
+    {
+        var o: Options = .{};
+        const a = [_][:0]const u8{ "zgrep", "--exec=", "pat" };
+        try std.testing.expectError(error.Usage, parseArgs(alloc, &a, &o));
+    }
+    {
+        var o: Options = .{};
+        const a = [_][:0]const u8{ "zgrep", "--execute= \t", "pat" };
+        try std.testing.expectError(error.Usage, parseArgs(alloc, &a, &o));
+    }
+    {
+        var o: Options = .{};
+        const a = [_][:0]const u8{ "zgrep", "--exec", " \t", "pat" };
+        try std.testing.expectError(error.Usage, parseArgs(alloc, &a, &o));
+    }
+    {
+        var o: Options = .{};
+        const a = [_][:0]const u8{ "zgrep", "-X", "", "pat" };
+        try std.testing.expectError(error.Usage, parseArgs(alloc, &a, &o));
+    }
+    {
+        var o: Options = .{};
+        const a = [_][:0]const u8{ "zgrep", "-X{}", "pat" };
         try std.testing.expectError(error.Usage, parseArgs(alloc, &a, &o));
     }
 }
