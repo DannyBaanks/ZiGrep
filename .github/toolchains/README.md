@@ -17,9 +17,6 @@ Both Linux workflows run an x86_64 host compiler. The release workflow also
 cross-compiles an aarch64 target using that same compiler; the aarch64 compiler
 archive has a different checksum and is not the archive used by these steps.
 
-This commit supplies the missing trusted digest for the Daybreak finding
-`acf_8e935062b8c9e01a2729c1539226775f`. It does not yet authenticate the workflow
-downloads: the Linux setup steps still need to download to a file, verify this
-pinned checksum before extraction or execution, and extract without `sudo`.
-The checksum file can be checked with `sha256sum -c` from the directory
-containing the downloaded archive.
+Both workflows call `install-zig-linux.sh` to download the archive into a
+private runner temporary directory. The script verifies this manifest before
+extracting the compiler as the runner user and adding it to the job's PATH.
