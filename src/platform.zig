@@ -47,6 +47,116 @@ pub var stdout_sink: ?StdoutSink = null;
 pub var stdout_prefix: []const u8 = "";
 pub var stdout_prefix_pending: std.atomic.Value(bool) = .init(false);
 
+const hex = "0123456789ABCDEF";
+
+fn appendHexEscape(out: *std.ArrayList(u8), gpa: std.mem.Allocator, byte: u8) std.mem.Allocator.Error!void {
+    try out.appendSlice(gpa, &.{ '\\', 'x', hex[byte >> 4], hex[byte & 0x0f] });
+}
+
+/// Appends an untrusted text field without allowing it to issue terminal
+/// commands or forge another output record. Printable bytes and valid UTF-8
+/// are preserved. C0, DEL, C1, and UTF-8-encoded C1 controls become visible
+/// `\xNN` byte escapes. Trusted separators and colour sequences are appended
+/// by callers, outside this boundary.
+pub fn appendTerminalSafe(
+    out: *std.ArrayList(u8),
+    gpa: std.mem.Allocator,
+    bytes: []const u8,
+    raw_output: bool,
+) std.mem.Allocator.Error!void {
+    if (raw_output) {
+        try out.appendSlice(gpa, bytes);
+        return;
+    }
+
+    var run_start: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const byte = bytes[i];
+
+        // Skip complete, valid UTF-8 sequences so continuation bytes in
+        // ordinary Unicode text are not mistaken for raw C1 bytes. U+0080
+        // through U+009F are the one valid-UTF-8 exception: terminals may
+        // still interpret them as controls, so expose both source bytes.
+        if (byte >= 0x80) {
+            const len: usize = if (byte >= 0xc2 and byte <= 0xdf)
+                2
+            else if (byte >= 0xe0 and byte <= 0xef)
+                3
+            else if (byte >= 0xf0 and byte <= 0xf4)
+                4
+            else
+                0;
+            if (len > 0 and i + len <= bytes.len and std.unicode.utf8ValidateSlice(bytes[i .. i + len])) {
+                if (byte == 0xc2 and bytes[i + 1] >= 0x80 and bytes[i + 1] <= 0x9f) {
+                    try out.appendSlice(gpa, bytes[run_start..i]);
+                    try appendHexEscape(out, gpa, byte);
+                    try appendHexEscape(out, gpa, bytes[i + 1]);
+                    i += 2;
+                    run_start = i;
+                } else {
+                    i += len;
+                }
+                continue;
+            }
+        }
+
+        if (byte <= 0x1f or (byte >= 0x7f and byte <= 0x9f)) {
+            try out.appendSlice(gpa, bytes[run_start..i]);
+            try appendHexEscape(out, gpa, byte);
+            i += 1;
+            run_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    try out.appendSlice(gpa, bytes[run_start..]);
+}
+
+/// Writes one diagnostic atomically while applying the same terminal boundary
+/// to its untrusted field as normal text output. Allocation failure reports a
+/// trusted fallback instead of either suppressing the error or using raw data.
+pub fn writeStderrField(
+    gpa: std.mem.Allocator,
+    prefix: []const u8,
+    field: []const u8,
+    suffix: []const u8,
+    raw_output: bool,
+) void {
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(gpa);
+    line.appendSlice(gpa, prefix) catch {
+        writeStderrLine("zgrep: diagnostic unavailable: out of memory\n");
+        return;
+    };
+    appendTerminalSafe(&line, gpa, field, raw_output) catch {
+        writeStderrLine("zgrep: diagnostic unavailable: out of memory\n");
+        return;
+    };
+    line.appendSlice(gpa, suffix) catch {
+        writeStderrLine("zgrep: diagnostic unavailable: out of memory\n");
+        return;
+    };
+    writeStderrLine(line.items);
+}
+
+test "terminal-safe fields escape controls and preserve Unicode" {
+    const gpa = std.testing.allocator;
+    const input = "plain\x00\x09\x1b]52;c;secret\x07\x0d\x08\x7f\x9b\xc2\x9b\xc4\x80";
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    try appendTerminalSafe(&out, gpa, input, false);
+    try std.testing.expectEqualStrings(
+        "plain\\x00\\x09\\x1B]52;c;secret\\x07\\x0D\\x08\\x7F\\x9B\\xC2\\x9B\xc4\x80",
+        out.items,
+    );
+
+    out.clearRetainingCapacity();
+    try appendTerminalSafe(&out, gpa, input, true);
+    try std.testing.expectEqualStrings(input, out.items);
+}
+
 pub fn writeStdout(io: std.Io, bytes: []const u8) bool {
     if (bytes.len > 0 and stdout_prefix_pending.swap(false, .acq_rel)) {
         if (!writeStdoutInner(io, stdout_prefix)) return false;
