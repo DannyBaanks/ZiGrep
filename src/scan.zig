@@ -1,4 +1,4 @@
-//! File scanning: open → size → mmap (read fallback) → binary probe →
+//! File scanning: open → size → bounded read → binary probe →
 //! match → `path:line:text` emission.
 //!
 //! Line tracking is incremental and never rescans the buffer: `line_start` and
@@ -177,10 +177,6 @@ pub fn decodeUtf16ToUtf8(gpa: Allocator, raw: []const u8, is_le: bool) Allocator
     return out.toOwnedSlice(gpa);
 }
 
-/// mmap below this size is rarely a win over a plain read; the read path
-/// exists mainly as a fallback for mappings the kernel refuses.
-pub const mmap_threshold = 256 * 1024;
-
 pub const FileScan = struct {
     matched: bool = false,
     lines: usize = 0,
@@ -339,9 +335,9 @@ fn emitMatches(
     line_start: usize,
     line: []const u8,
 ) Allocator.Error!void {
-    var from: usize = 0;
-    while (from <= line.len) {
-        const m = searcher.matchSpan(line, from) orelse break;
+    var matches = try searcher.spanIterator(gpa, line, 0);
+    defer matches.deinit();
+    while (matches.next()) |m| {
         if (m.end > m.start) {
             if (cfg.json) {
                 try out_json.emitLineEvent(out, gpa, .{
@@ -353,7 +349,6 @@ fn emitMatches(
                     .kind = .occurrence,
                     .text = if (cfg.replace) |rep| rep else line[m.start..m.end],
                 });
-                from = m.end;
                 continue;
             }
             // `-b -o`: grep prints the offset of the MATCH, absolute in the
@@ -363,7 +358,6 @@ fn emitMatches(
             try out.appendSlice(gpa, if (cfg.replace) |rep| rep else line[m.start..m.end]);
             try out.append(gpa, out_sep);
         }
-        from = if (m.end == m.start) m.start + 1 else m.end;
     }
 }
 
@@ -389,11 +383,13 @@ fn emitReplacedLine(
     if (cfg.json) {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(gpa);
+        var matches = try searcher.spanIterator(gpa, line, 0);
+        defer matches.deinit();
         var from: usize = 0;
-        while (from <= line.len) {
-            const m = searcher.matchSpan(line, from) orelse break;
+        var first: ?Match = null;
+        while (matches.next()) |m| {
+            if (first == null) first = m;
             if (m.end == m.start) {
-                from = m.start + 1;
                 continue;
             }
             try buf.appendSlice(gpa, line[from..m.start]);
@@ -406,7 +402,7 @@ fn emitReplacedLine(
             .line_no = line_no,
             .line_start = line_start,
             .line_bytes = line,
-            .span = searcher.matchSpan(line, 0),
+            .span = first,
             .kind = .match,
             .text = buf.items,
         });
@@ -414,11 +410,11 @@ fn emitReplacedLine(
     }
     const off: ?usize = if (cfg.byte_offset) line_start else null;
     try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', line_no, cfg.null_filename, cfg.color, off);
+    var matches = try searcher.spanIterator(gpa, line, 0);
+    defer matches.deinit();
     var from: usize = 0;
-    while (from <= line.len) {
-        const m = searcher.matchSpan(line, from) orelse break;
+    while (matches.next()) |m| {
         if (m.end == m.start) {
-            from = m.start + 1;
             continue;
         }
         try out.appendSlice(gpa, line[from..m.start]);
@@ -497,18 +493,25 @@ fn emitLineSpanned(
     show_path: bool,
     line_no: usize,
     line: []const u8,
-    column_override: ?usize,
+    span_override: ?Match,
     line_start: usize,
 ) Allocator.Error!void {
-    var first: ?Match = null;
-    if (cfg.column) first = searcher.matchSpan(line, 0);
+    var span_iter: ?search.SpanIterator = null;
+    defer if (span_iter) |*it| it.deinit();
+    var first = span_override;
+    var first_from_iter = false;
+    if (first == null and (cfg.column or cfg.json)) {
+        span_iter = try searcher.spanIterator(gpa, line, 0);
+        first = span_iter.?.next();
+        first_from_iter = true;
+    }
     if (cfg.json) {
         try out_json.emitLineEvent(out, gpa, .{
             .path = path,
             .line_no = line_no,
             .line_bytes = line,
             .line_start = line_start,
-            .span = first orelse searcher.matchSpan(line, 0),
+            .span = first,
             .kind = .match,
             .text = line,
             .inverted = cfg.invert,
@@ -528,9 +531,9 @@ fn emitLineSpanned(
         if (cfg.color) try out.appendSlice(gpa, color_off);
         try out.append(gpa, ':');
     }
-    if (column_override) |col| {
+    if (span_override) |m| {
         var cbuf: [24]u8 = undefined;
-        const c = std.fmt.bufPrint(&cbuf, "{d}:", .{col + 1}) catch unreachable;
+        const c = std.fmt.bufPrint(&cbuf, "{d}:", .{m.start + 1}) catch unreachable;
         try out.appendSlice(gpa, c);
     } else if (first) |m| {
         var cbuf: [24]u8 = undefined;
@@ -542,11 +545,12 @@ fn emitLineSpanned(
         try out.append(gpa, out_sep);
         return;
     }
+    if (span_iter == null) span_iter = try searcher.spanIterator(gpa, line, 0);
     var from: usize = 0;
-    while (from < line.len) {
-        const m = searcher.matchSpan(line, from) orelse break;
+    var current = if (first_from_iter) first else span_iter.?.next();
+    while (current) |m| {
+        current = span_iter.?.next();
         if (m.end == m.start) {
-            from = m.start + 1;
             continue;
         }
         try out.appendSlice(gpa, line[from..m.start]);
@@ -646,11 +650,10 @@ fn scanBufferLines(
             if (mode == .quiet or mode == .files or mode == .files_without_match) return res;
 
             if (mode == .count_matches) {
-                var from: usize = 0;
-                while (from <= line_slice.len) {
-                    const m = searcher.matchSpan(line_slice, from) orelse break;
+                var matches = try searcher.spanIterator(gpa, line_slice, 0);
+                defer matches.deinit();
+                while (matches.next()) |m| {
                     if (m.end > m.start) res.matches += 1;
-                    from = if (m.end == m.start) m.start + 1 else m.end;
                 }
             }
 
@@ -671,15 +674,10 @@ fn scanBufferLines(
                     // rg: every match on its own line, each one printing the
                     // WHOLE line with its column. That can repeat a line once
                     // per match; rg warns about exactly that.
-                    var vfrom: usize = 0;
-                    while (vfrom <= line_slice.len) {
-                        const m = searcher.matchSpan(line_slice, vfrom) orelse break;
-                        try emitLineSpanned(out, gpa, searcher, config, path, show_path, line_no, print_slice, m.start, line_start);
-                        if (m.end == m.start) {
-                            vfrom = m.start + 1;
-                        } else {
-                            vfrom = m.end;
-                        }
+                    var matches = try searcher.spanIterator(gpa, line_slice, 0);
+                    defer matches.deinit();
+                    while (matches.next()) |m| {
+                        try emitLineSpanned(out, gpa, searcher, config, path, show_path, line_no, print_slice, m, line_start);
                         if (m.end <= m.start) break;
                     }
                 } else if (spans and (config.only_matching or config.replace != null)) {
@@ -1076,11 +1074,10 @@ pub fn scanBuffer(
             // The fast path reports one line per match, but `--count-matches`
             // counts MATCHES: every match of the line has to be counted.
             const line_slice = data[line_start..line_end];
-            var from: usize = 0;
-            while (from <= line_slice.len) {
-                const mm = searcher.matchSpan(line_slice, from) orelse break;
+            var matches = try searcher.spanIterator(gpa, line_slice, 0);
+            defer matches.deinit();
+            while (matches.next()) |mm| {
                 if (mm.end > mm.start) res.matches += 1;
-                from = if (mm.end == mm.start) mm.start + 1 else mm.end;
             }
         }
         if (mode == .lines) {
@@ -1104,8 +1101,6 @@ pub fn scanBuffer(
     }
     return res;
 }
-
-const map_failed: usize = @bitCast(@as(isize, -1));
 
 /// Scans a single file. Never returns `error`; failures are reported through
 /// `FileScan.err` so one unreadable file cannot abort a whole run.
@@ -1191,19 +1186,9 @@ fn scanFilePortable(
         }
     }
 
-    if (size >= mmap_threshold) {
-        if (std.Io.File.MemoryMap.create(io, file, .{
-            .len = size,
-            .protection = .{ .read = true, .write = false },
-        })) |map_value| {
-            var map = map_value;
-            defer map.destroy(io);
-            processBuffer(gpa, searcher, map.memory, path, show_path, mode, binary, config, out, &res);
-            if (finishFile(out, gpa, path, show_path, mode, res, config, prov_start, map.memory, provSourceOf(map.memory, config), mtime_from)) |err| res.err = err;
-            return res;
-        } else |_| {}
-    }
-
+    // Keep the searched bytes in owned storage. A concurrent truncation can
+    // make this positional read short, but cannot invalidate bytes after the
+    // read and raise a process-wide mapping fault while they are searched.
     const data = gpa.alloc(u8, size) catch {
         res.err = .NOMEM;
         return res;
@@ -1343,7 +1328,7 @@ fn scanFileLinux(
             if (finishFile(out, gpa, path, show_path, mode, res, config, prov_start, data, if (utf16_bom != null) .file_utf16 else .file, .{ .fd = fd })) |e| res.err = e;
             return res;
         }
-        // File >= sbuf.len: rewind to 0 for mmap/read fallback.
+        // File >= sbuf.len: rewind to 0 for the owned-read fallback.
         _ = linux.lseek(fd, 0, linux.SEEK.SET);
     }
 
@@ -1360,49 +1345,17 @@ fn scanFileLinux(
         return res;
     }
 
-    // --- obtain a readable view of the whole file -------------------------
-    var data: []const u8 = &.{};
-    var mapped = false;
-    var owned: ?[]u8 = null;
-
-    if (size < mmap_threshold) {
-        // Small file: one bounded read beats mmap's page-fault setup.
-        const buf = gpa.alloc(u8, size) catch {
-            res.err = .NOMEM;
-            return res;
-        };
-        owned = buf;
-        if (readFully(fd, buf)) |e| {
-            gpa.free(buf);
-            res.err = e;
-            return res;
-        }
-        data = buf;
-    } else {
-        const mrc = linux.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
-        if (mrc != map_failed) {
-            data = @as([*]align(1) const u8, @ptrFromInt(mrc))[0..size];
-            mapped = true;
-        } else {
-            const buf = gpa.alloc(u8, size) catch {
-                res.err = .NOMEM;
-                return res;
-            };
-            owned = buf;
-            if (readFully(fd, buf)) |e| {
-                gpa.free(buf);
-                res.err = e;
-                return res;
-            }
-            data = buf;
-        }
-    }
-    defer {
-        if (mapped) {
-            _ = linux.munmap(@ptrCast(data.ptr), data.len);
-        } else if (owned) |b| {
-            gpa.free(b);
-        }
+    // Copy the size snapshot into owned storage before searching it. If a
+    // writer truncates the file, readFully reports the short read as .IO;
+    // once complete, later file changes cannot invalidate this slice.
+    const data = gpa.alloc(u8, size) catch {
+        res.err = .NOMEM;
+        return res;
+    };
+    defer gpa.free(data);
+    if (readFully(fd, data)) |e| {
+        res.err = e;
+        return res;
     }
 
     // --- search (binary rule in searchBytes) ------------------------------
@@ -1627,6 +1580,23 @@ fn readFully(fd: i32, buf: []u8) ?linux.E {
 // ---------------------------------------------------------------------------
 // Tests: known ground truth for line tracking and emission format.
 // ---------------------------------------------------------------------------
+
+test "readFully: EOF before the snapshot length is an IO error" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "short.txt", .data = "abc" });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, ".zig-cache/tmp/{s}/short.txt", .{tmp.sub_path[0..]});
+    const rc = linux.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true }, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
+    defer _ = linux.close(fd);
+
+    var buf: [4]u8 = undefined;
+    try std.testing.expectEqual(@as(?linux.E, .IO), readFully(fd, &buf));
+}
 
 fn runWithConfig(
     data: []const u8,
@@ -1860,6 +1830,34 @@ test "scanFile: files-without-match (-L)" {
     const res = scanFile(std.testing.io, gpa, &searcher, "src/root.zig", false, .files_without_match, false, .{ .show_line_no = true,}, &out, null, null);
     try std.testing.expect(!res.matched);
     try std.testing.expectEqualStrings("src/root.zig\n", out.items);
+}
+
+test "scanFile: large files remain searchable through owned reads" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const body = try gpa.alloc(u8, 256 * 1024 + 32);
+    defer gpa.free(body);
+    @memset(body, 'a');
+    const marker = "needle";
+    @memcpy(body[body.len - marker.len - 1 .. body.len - 1], marker);
+    body[body.len - 1] = '\n';
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "large.txt", .data = body });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, ".zig-cache/tmp/{s}/large.txt", .{tmp.sub_path[0..]});
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const searcher = Searcher.init(marker, .auto);
+    const res = scanFile(std.testing.io, gpa, &searcher, path, false, .count, false, .{}, &out, null, null);
+
+    try std.testing.expect(res.err == null);
+    try std.testing.expect(res.matched);
+    try std.testing.expectEqual(@as(usize, 1), res.lines);
+    try std.testing.expectEqual(body.len, res.bytes);
+    try std.testing.expectEqualStrings("1\n", out.items);
 }
 
 test "scanFile: en auto la sonda es la primera lectura y sus bytes se escanean" {
@@ -2163,6 +2161,26 @@ test "scanBuffer: --count-matches counts MATCHES, not lines" {
         const br = try scanBuffer(std.testing.allocator, data, &searcher, "f.txt", true, .count_matches, .{ .only_matching = true }, &out);
         try std.testing.expectEqual(@as(usize, 3), br.matches);
     }
+}
+
+test "scanBuffer: span modes reuse adversarial regex boundaries" {
+    // `a.*z` remains live through the whole record while `a` accepts at each
+    // byte. All span-producing modes must preserve those four matches without
+    // replaying the remaining suffix for every occurrence.
+    const searcher = try search.build(std.heap.page_allocator, &.{"a.*z|a"}, .{});
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+
+    _ = try scanBuffer(std.testing.allocator, "aaaa\n", &searcher, "f", false, .lines, .{ .only_matching = true }, &out);
+    try std.testing.expectEqualStrings("a\na\na\na\n", out.items);
+
+    out.clearRetainingCapacity();
+    const counted = try scanBuffer(std.testing.allocator, "aaaa\n", &searcher, "f", false, .count_matches, .{}, &out);
+    try std.testing.expectEqual(@as(usize, 4), counted.matches);
+
+    out.clearRetainingCapacity();
+    _ = try scanBuffer(std.testing.allocator, "aaaa\n", &searcher, "f", false, .lines, .{ .replace = "X" }, &out);
+    try std.testing.expectEqualStrings("XXXX\n", out.items);
 }
 
 test "scanBuffer: -z makes NUL the RECORD separator, not the field separator" {

@@ -3,10 +3,12 @@
 //! Pipeline: pattern bytes -> AST -> Thompson NFA (`Program`, immutable and
 //! shared by every thread) -> lazily built DFA (`Dfa`, one per thread, cached
 //! in a threadlocal). A scan is one table lookup per input byte and never
-//! backtracks, so the cost is linear in the haystack.
+//! backtracks, so the cost is linear in the haystack. Match boundaries use a
+//! reverse dynamic-programming pass over the same NFA, also linear in the
+//! haystack for a fixed compiled pattern.
 //!
-//! The engine answers exactly one question: "does this line contain a match?"
-//! (grep semantics). It therefore never tracks match boundaries or captures.
+//! The engine answers whether a line matches and, when requested, tracks
+//! leftmost-longest match boundaries. It does not track captures.
 //!
 //! Supported syntax (ERE-like, the same dialect as `rg`):
 //!   literals   .   [abc] [^a-z] [[:alpha:]]   \d \D \w \W \s \S   \n \t \r
@@ -131,6 +133,7 @@ const Parser = struct {
 
     fn parseRepeat(self: *Parser) CompileError!*Node {
         var atom = try self.parseAtom();
+        var quantified = false;
         while (self.peek()) |c| {
             var mn: u32 = 0;
             var mx: u32 = inf;
@@ -167,6 +170,10 @@ const Parser = struct {
                 },
                 else => break,
             }
+            // A second postfix operator would add another recursive AST
+            // layer without crossing the parser's group-depth limit.
+            if (quantified) return fail("multiple repeat operators");
+            quantified = true;
             // lazy / possessive suffix has no effect on "does the line match"
             if (self.peek() == '?') self.i += 1;
             atom = try self.newNode(.{ .rep = .{ .child = atom, .min = mn, .max = mx } });
@@ -666,6 +673,8 @@ pub fn compile(gpa: Allocator, root: *const Node) CompileError!*Program {
 // ---------------------------------------------------------------------------
 
 const unknown: u32 = std.math.maxInt(u32);
+/// Sentinel used by the span table for a start position with no match.
+pub const no_match_end: usize = std.math.maxInt(usize);
 /// A match location inside a line: `data[start..end)`.
 pub const Span = struct {
     start: usize,
@@ -689,8 +698,7 @@ const State = struct {
     nodes: []const u32,
     /// -1 unknown, 0 no, 1 yes: does the state accept at end of line?
     accept_end: i8 = -1,
-    /// True when the state's NFA set contains the match node: a match just
-    /// completed. Used by the span runner (`nextMatch`) to recover WHERE.
+    /// True when the state's NFA set contains the match node.
     accepting: bool = false,
 };
 
@@ -701,11 +709,6 @@ pub const Dfa = struct {
     arena: std.heap.ArenaAllocator,
     states: std.ArrayList(State) = .empty,
     trans: std.ArrayList(u32) = .empty,
-    /// Same transitions as `trans`, but WITHOUT injecting `prog.start` on
-    /// every byte. That second table is what makes the span runner possible:
-    /// "match anywhere" collapses the instant a match completes (it cannot
-    /// say where it started), while "match from position p" runs anchored.
-    trans_span: std.ArrayList(u32) = .empty,
     /// The transitions the line scanner (`firstMatchingLineImpl`) may take
     /// without looking at the byte or the target: `unknown` unless the
     /// target is known, does not accept, no `\b` ends a match before the
@@ -730,8 +733,58 @@ pub const Dfa = struct {
     seeds: std.ArrayList(u32) = .empty,
     /// Stack of the zero-width walks (`zeroWidthMatch`, `seedAfterAssert`).
     zw_stack: std.ArrayList(u32) = .empty,
+    /// Span extraction computes the longest accepting end for every exact
+    /// start in one reverse pass. These are the current and next NFA-boundary
+    /// values; `span_in_*` is the reverse adjacency of zero-width edges.
+    span_values: []usize,
+    span_next_values: []usize,
+    span_in_offsets: []usize,
+    span_in_nodes: []u32,
 
     pub fn create(gpa: Allocator, prog: *const Program) Allocator.Error!*Dfa {
+        const span_values = try gpa.alloc(usize, prog.nodes.len);
+        const span_next_values = try gpa.alloc(usize, prog.nodes.len);
+        const span_in_offsets = try gpa.alloc(usize, prog.nodes.len + 1);
+        @memset(span_in_offsets, 0);
+        for (prog.nodes) |n| {
+            switch (n.kind) {
+                .split => {
+                    span_in_offsets[@as(usize, n.out) + 1] += 1;
+                    span_in_offsets[@as(usize, n.out1) + 1] += 1;
+                },
+                .bol, .eol, .wb, .nwb, .ws, .we => {
+                    span_in_offsets[@as(usize, n.out) + 1] += 1;
+                },
+                .set, .match => {},
+            }
+        }
+        for (1..span_in_offsets.len) |i| span_in_offsets[i] += span_in_offsets[i - 1];
+        const span_in_nodes = try gpa.alloc(u32, span_in_offsets[prog.nodes.len]);
+
+        // Use span_values as insertion cursors while constructing the compact
+        // reverse adjacency; it is reset to the no-match sentinel below.
+        @memcpy(span_values, span_in_offsets[0..prog.nodes.len]);
+        for (prog.nodes, 0..) |n, parent_idx| {
+            switch (n.kind) {
+                .split => {
+                    const out: usize = n.out;
+                    span_in_nodes[span_values[out]] = @intCast(parent_idx);
+                    span_values[out] += 1;
+                    const out1: usize = n.out1;
+                    span_in_nodes[span_values[out1]] = @intCast(parent_idx);
+                    span_values[out1] += 1;
+                },
+                .bol, .eol, .wb, .nwb, .ws, .we => {
+                    const out: usize = n.out;
+                    span_in_nodes[span_values[out]] = @intCast(parent_idx);
+                    span_values[out] += 1;
+                },
+                .set, .match => {},
+            }
+        }
+        @memset(span_values, no_match_end);
+        @memset(span_next_values, no_match_end);
+
         const d = try gpa.create(Dfa);
         d.* = .{
             .prog = prog,
@@ -739,6 +792,10 @@ pub const Dfa = struct {
             .gpa = gpa,
             .arena = std.heap.ArenaAllocator.init(gpa),
             .mark = try gpa.alloc(u32, prog.nodes.len),
+            .span_values = span_values,
+            .span_next_values = span_next_values,
+            .span_in_offsets = span_in_offsets,
+            .span_in_nodes = span_in_nodes,
         };
         @memset(d.mark, 0);
         try d.reset();
@@ -750,13 +807,16 @@ pub const Dfa = struct {
         self.gpa.free(self.mark);
         self.states.deinit(self.gpa);
         self.trans.deinit(self.gpa);
-        self.trans_span.deinit(self.gpa);
         self.trans_fast.deinit(self.gpa);
         self.index.deinit(self.gpa);
         self.stack.deinit(self.gpa);
         self.work.deinit(self.gpa);
         self.seeds.deinit(self.gpa);
         self.zw_stack.deinit(self.gpa);
+        self.gpa.free(self.span_values);
+        self.gpa.free(self.span_next_values);
+        self.gpa.free(self.span_in_offsets);
+        self.gpa.free(self.span_in_nodes);
         self.gpa.destroy(self);
     }
 
@@ -768,7 +828,6 @@ pub const Dfa = struct {
     fn reset(self: *Dfa) Allocator.Error!void {
         self.states.clearRetainingCapacity();
         self.trans.clearRetainingCapacity();
-        self.trans_span.clearRetainingCapacity();
         self.trans_fast.clearRetainingCapacity();
         self.index.clearRetainingCapacity();
         _ = self.arena.reset(.retain_capacity);
@@ -776,7 +835,6 @@ pub const Dfa = struct {
         // state 0 is the absorbing dead state (kept for id stability).
         try self.states.append(self.gpa, .{ .nodes = &.{}, .accept_end = 0 });
         try self.trans.appendNTimes(self.gpa, 0, 256);
-        try self.trans_span.appendNTimes(self.gpa, 0, 256);
         try self.trans_fast.appendNTimes(self.gpa, unknown, self.fastWidth());
         self.seeds.clearRetainingCapacity();
         try self.seeds.append(self.gpa, self.prog.start);
@@ -839,15 +897,6 @@ pub const Dfa = struct {
         return self.states.items[s].accepting;
     }
 
-    /// True when no NFA thread is alive in `s` (it can never accept again).
-    fn is_dead(self: *const Dfa, s: u32) bool {
-        const nodes = self.states.items[s].nodes;
-        for (nodes) |id| {
-            if (id != self.prog.match_node) return false;
-        }
-        return true;
-    }
-
     fn intern(self: *Dfa, nodes: []const u32) Allocator.Error!u32 {
         const key = std.mem.sliceAsBytes(nodes);
         if (self.index.get(key)) |id| return id;
@@ -871,7 +920,6 @@ pub const Dfa = struct {
             .accepting = has_match(list, self.prog.match_node),
         });
         try self.trans.appendNTimes(self.gpa, unknown, 256);
-        try self.trans_span.appendNTimes(self.gpa, unknown, 256);
         try self.trans_fast.appendNTimes(self.gpa, unknown, self.fastWidth());
         try self.index.put(self.gpa, std.mem.sliceAsBytes(owned), id);
         return id;
@@ -998,7 +1046,7 @@ pub const Dfa = struct {
                 var t = self.trans.items[@as(usize, s) * 256 + b];
                 if (t == unknown) {
                     const gen = self.flushes;
-                    t = try self.step(s, b, true, false, false);
+                    t = try self.step(s, b, false);
                     fast = self.trans_fast.items;
                     // A flush killed `s`: nothing to cache under it.
                     if (self.flushes != gen) {
@@ -1049,7 +1097,7 @@ pub const Dfa = struct {
             }
             if (try self.acceptWord(s, prev_word, isWordByte(b))) return ls;
             const gen = self.flushes;
-            const t = try self.step(s, b, true, false, prev_word);
+            const t = try self.step(s, b, prev_word);
             fast = self.trans_fast.items;
             if (self.states.items[t].accepting) return ls;
             if (self.flushes == gen and b != 0 and b != '\r')
@@ -1108,7 +1156,7 @@ pub const Dfa = struct {
             // without consuming b.
             if (try self.acceptWord(s, prev_word, isWordByte(b))) return ls;
             var t = self.trans.items[@as(usize, s) * 256 + b];
-            if (t == unknown or self.prog.has_wb) t = try self.step(s, b, true, false, prev_word);
+            if (t == unknown or self.prog.has_wb) t = try self.step(s, b, prev_word);
             prev_word = isWordByte(b);
             if (self.isAccepting(t)) return ls;
             s = t;
@@ -1123,20 +1171,13 @@ pub const Dfa = struct {
 
     /// Computes (and caches) the transition of `s` on byte `b`.
     ///
-    /// `inject` re-seeds `prog.start` every step, which is what "the regex
-    /// matches somewhere after here" needs. The span runner passes `false`:
-    /// it must know where a match STARTED, so no new threads may appear
-    /// mid-run.
-    /// `at_bol` says the position we are ENTERING is a line start. In normal
-    /// mode that is always false (the start state already carries BOL); in
-    /// multiline mode it is true whenever the byte we just consumed was `\n`,
-    /// which is what keeps `^`/`$` per-line while the match spans lines.
+    /// Re-seeding `prog.start` every step is what "the regex matches somewhere
+    /// after here" needs. Exact span boundaries are computed separately by
+    /// `spanEnds`, which retains each exact start instead of injecting here.
     fn step(
         self: *Dfa,
         s: u32,
         b: u8,
-        inject: bool,
-        at_bol: bool,
         prev_word: bool,
     ) Allocator.Error!u32 {
         const gen_before = self.flushes;
@@ -1163,14 +1204,13 @@ pub const Dfa = struct {
                 try self.seeds.append(self.gpa, n.out);
             }
         }
-        if (inject) try self.seeds.append(self.gpa, prog.start);
-        const r = try self.closure(at_bol, false);
+        try self.seeds.append(self.gpa, prog.start);
+        const r = try self.closure(false, false);
         const target = try self.intern(r);
         // The cache keys on (state, byte) alone; with `\b` the previous byte
         // changes the answer, so only cache when the pattern has none.
         if (self.flushes == gen_before and !prog.has_wb) {
-            const table = if (inject) &self.trans else &self.trans_span;
-            table.items[@as(usize, s) * 256 + b] = target;
+            self.trans.items[@as(usize, s) * 256 + b] = target;
         }
         return target;
     }
@@ -1253,10 +1293,6 @@ pub const Dfa = struct {
 
     /// Leftmost-longest match inside `data[from..to)`, with both ends.
     /// `data` is a single line (no '\n' expected); position 0 is BOL.
-    ///
-    /// Restarting at every position makes this the classic $O(n^2)$ worst
-    /// case, which is exactly what a POSIX leftmost-longest engine does; in
-    /// practice callers only reach it for lines that already matched.
     pub fn nextMatch(self: *Dfa, data: []const u8, from: usize, to: usize) ?Span {
         return self.nextMatchImpl(data, from, to) catch null;
     }
@@ -1269,66 +1305,101 @@ pub const Dfa = struct {
     }
 
     fn nextMatchMultiImpl(self: *Dfa, data: []const u8, from: usize, to: usize) Allocator.Error!?Span {
+        return self.nextMatchFromEnds(data, from, to, true);
+    }
+
+    fn nextMatchImpl(self: *Dfa, data: []const u8, from: usize, to: usize) Allocator.Error!?Span {
+        return self.nextMatchFromEnds(data, from, to, false);
+    }
+
+    fn nextMatchFromEnds(self: *Dfa, data: []const u8, from: usize, to: usize, multiline: bool) Allocator.Error!?Span {
+        if (from > to) return null;
+        const ends = try self.spanEnds(self.gpa, data, to, multiline);
+        defer self.gpa.free(ends);
         var p = from;
-        while (p <= to) : (p += 1) {
-            var s = self.init_bol;
-            var best_end: ?usize = null;
-            if (self.isAccepting(s)) best_end = p;
-            var i = p;
-            var prev_word = i > 0 and isWordByte(data[i - 1]);
-            while (i < to) : (i += 1) {
-                const b = data[i];
-                const nl = b == '\n';
-                if (try self.acceptWord(s, prev_word, isWordByte(b))) best_end = i;
-                var t = self.trans_span.items[@as(usize, s) * 256 + b];
-                if (t == unknown or self.prog.has_wb) t = try self.step(s, b, false, nl, prev_word);
-                prev_word = isWordByte(b);
-                if (nl and try self.acceptEnd(s, prev_word)) best_end = i;
-                if (self.isAccepting(t)) best_end = i + 1;
-                if (self.is_dead(t)) break;
-                s = t;
-            }
-            if (best_end) |e| return .{ .start = p, .end = e };
+        while (true) {
+            if (ends[p] != no_match_end) return .{ .start = p, .end = ends[p] };
             if (p == to) break;
+            p += 1;
         }
         return null;
     }
 
-    fn nextMatchImpl(self: *Dfa, data: []const u8, from: usize, to: usize) Allocator.Error!?Span {
-        var p = from;
-        while (p <= to) : (p += 1) {
-            var s = if (p == 0) self.init_bol else self.init_mid;
-            var best_end: ?usize = null;
-            // `$` is an end-of-LINE assertion, and `nextMatch` is handed one
-            // line: it can only fire once the whole slice is consumed (or
-            // immediately on an empty line). Asking acceptEnd at every step
-            // would let `a$` match the first 'a' of "aaaa".
-            if (self.isAccepting(s)) best_end = p;
-            if (best_end == null and to == p and try self.acceptEnd(s, false)) best_end = p;
-            var i = p;
-            var prev_word = i > 0 and isWordByte(data[i - 1]);
-            while (i < to) : (i += 1) {
-                const b = data[i];
-                // A `\b`/`\B` holding at i ends the match HERE, without
-                // consuming b: that is what a zero-width assertion means.
-                if (try self.acceptWord(s, prev_word, isWordByte(b))) best_end = i;
-                var t = self.trans_span.items[@as(usize, s) * 256 + b];
-                if (t == unknown or self.prog.has_wb) t = try self.step(s, b, false, false, prev_word);
-                prev_word = isWordByte(b);
-                if (self.isAccepting(t)) best_end = i + 1;
+    /// For every exact start in `data[0..to]`, returns the longest accepting
+    /// end, or `no_match_end`. The recurrence is evaluated from right to left:
+    /// consuming nodes read the already-computed next boundary, while a
+    /// worklist propagates each value backwards over zero-width NFA edges.
+    ///
+    /// There is one outer pass over the record and no walk restarted at each
+    /// candidate byte. For a fixed compiled pattern this is linear in record
+    /// length, and callers can reuse the table for every non-overlapping span.
+    pub fn spanEnds(
+        self: *Dfa,
+        gpa: Allocator,
+        data: []const u8,
+        to: usize,
+        multiline: bool,
+    ) Allocator.Error![]usize {
+        std.debug.assert(to <= data.len);
+        const ends = try gpa.alloc(usize, to + 1);
+        errdefer gpa.free(ends);
+        @memset(ends, no_match_end);
+        @memset(self.span_values, no_match_end);
+        @memset(self.span_next_values, no_match_end);
 
-                // Leftmost-LONGEST: a `$` match that reaches the end of the
-                // line is longer than any match recorded so far (an empty
-                // `x*` at the start used to win: `-o -e '.$' -e 'x*'` on
-                // "C" printed nothing; found by scripts/diff_fuzz.zig).
-                if (i + 1 == to and try self.acceptEnd(t, prev_word)) best_end = i + 1;
-                if (self.is_dead(t)) break;
-                s = t;
+        const prog = self.prog;
+        var p = to + 1;
+        while (p > 0) {
+            p -= 1;
+            @memset(self.span_values, no_match_end);
+            self.stack.clearRetainingCapacity();
+
+            // Reaching the match node at this boundary accepts an empty
+            // suffix. Consuming nodes take their value from boundary p + 1.
+            self.span_values[prog.match_node] = p;
+            try self.stack.append(self.gpa, prog.match_node);
+            if (p < to) {
+                const b = data[p];
+                for (prog.nodes, 0..) |n, id| {
+                    if (n.kind != .set or !prog.sets[n.set][b]) continue;
+                    const end = self.span_next_values[n.out];
+                    if (end == no_match_end) continue;
+                    self.span_values[id] = end;
+                    try self.stack.append(self.gpa, @intCast(id));
+                }
             }
-            if (best_end) |e| return .{ .start = p, .end = e };
-            if (p == to) break;
+
+            const at_bol = p == 0 or (multiline and data[p - 1] == '\n');
+            const at_eol = p == to or (multiline and data[p] == '\n');
+            const prev_word = p > 0 and isWordByte(data[p - 1]);
+            const next_word = p < to and isWordByte(data[p]);
+            while (self.stack.pop()) |child| {
+                const end = self.span_values[child];
+                const first = self.span_in_offsets[child];
+                const last = self.span_in_offsets[@as(usize, child) + 1];
+                for (self.span_in_nodes[first..last]) |parent| {
+                    const kind = prog.nodes[parent].kind;
+                    const holds = switch (kind) {
+                        .split => true,
+                        .bol => at_bol,
+                        .eol => at_eol,
+                        .wb, .nwb, .ws, .we => wordAssert(kind, prev_word, next_word),
+                        .set, .match => false,
+                    };
+                    if (!holds) continue;
+                    const old = self.span_values[parent];
+                    if (old != no_match_end and old >= end) continue;
+                    self.span_values[parent] = end;
+                    try self.stack.append(self.gpa, parent);
+                }
+            }
+
+            ends[p] = self.span_values[prog.start];
+            const previous = self.span_values;
+            self.span_values = self.span_next_values;
+            self.span_next_values = previous;
         }
-        return null;
+        return ends;
     }
 };
 
@@ -1391,6 +1462,9 @@ test "regex: repeats and alternation" {
     try std.testing.expect(!try testMatch("(ab){2}", "xabax", plain));
     try std.testing.expect(try testMatch("a{2,3}", "baab", plain));
     try std.testing.expect(!try testMatch("a{2,3}", "bab", plain));
+    // A trailing lazy marker remains valid; match preference is irrelevant
+    // because this engine only reports whether a line contains a match.
+    try std.testing.expect(try testMatch("a+?", "baab", plain));
     try std.testing.expect(try testMatch("fn\\s+\\w+\\(", "pub fn main() {", plain));
 }
 
@@ -1589,6 +1663,21 @@ test "regex: errors" {
     _ = try parse(arena.allocator(), "a\\bz", plain);
     try std.testing.expectError(error.BadRegex, parse(arena.allocator(), "(?<=x)a", plain));
     try std.testing.expectError(error.BadRegex, parse(arena.allocator(), "a)", plain));
+}
+
+test "regex: stacked repeat operators are rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const patterns = [_][]const u8{
+        "a**",
+        "a+{2}",
+        "a{0,1}{0,1}",
+        "a{1,2}?+",
+    };
+    for (patterns) |pattern| {
+        try std.testing.expectError(error.BadRegex, parse(arena.allocator(), pattern, plain));
+        try std.testing.expectEqualStrings("multiple repeat operators", last_error);
+    }
 }
 
 test "regex: word boundaries" {

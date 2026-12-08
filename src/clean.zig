@@ -373,8 +373,21 @@ const sel_max = 512;
 pub const Selection = struct {
     items: [sel_max]usize = undefined,
     len: usize = 0,
+    /// True when a valid index could not fit; callers must reject the result.
+    overflowed: bool = false,
+
+    fn append(self: *Selection, index: usize) bool {
+        if (self.len >= self.items.len) {
+            self.overflowed = true;
+            return false;
+        }
+        self.items[self.len] = index;
+        self.len += 1;
+        return true;
+    }
 
     pub fn slice(self: *const Selection) []const usize {
+        if (self.overflowed or self.len > self.items.len) return self.items[0..0];
         return self.items[0..self.len];
     }
 };
@@ -396,8 +409,7 @@ pub fn parseSelection(input: []const u8, count: usize, flags: []const Risk) Sele
         var i: usize = 0;
         while (i < count) : (i += 1) {
             if (only_safe and (flags[i].protected or flags[i].active)) continue;
-            if (out.len < sel_max) out.items[out.len] = i;
-            out.len += 1;
+            if (!out.append(i)) return out;
         }
         return out;
     }
@@ -411,17 +423,15 @@ pub fn parseSelection(input: []const u8, count: usize, flags: []const Risk) Sele
                 const b = std.fmt.parseInt(usize, part[d + 1 ..], 10) catch continue;
                 if (b < a) continue;
                 var k = a;
-                while (k <= b and k <= count + 1) : (k += 1) {
-                    if (k >= 1 and k <= count and out.len < sel_max) {
-                out.items[out.len] = k - 1;
-                out.len += 1;
-            }
+                while (k <= b and k <= count) {
+                    if (k >= 1 and !out.append(k - 1)) return out;
+                    if (k == b or k == count) break;
+                    k += 1;
                 }
             }
         } else {
             const n = std.fmt.parseInt(usize, part, 10) catch continue;
-            if (n >= 1 and n <= count and out.len < sel_max) out.items[out.len] = n - 1;
-            if (out.len < sel_max) out.len += 1;
+            if (n >= 1 and n <= count and !out.append(n - 1)) return out;
         }
     }
     return out;
@@ -460,6 +470,41 @@ test "parseSelection: sintaxis de marcado" {
         // all incluye activos y protegidos; safe no
         try std.testing.expectEqual(@as(usize, 4), parseSelection("all", 4, &flags).len);
         try std.testing.expectEqual(@as(usize, 2), parseSelection("safe", 4, &flags).len);
+    }
+    {
+        const got = parseSelection("0,5,no-numero", 4, &flags);
+        try std.testing.expectEqual(@as(usize, 0), got.len);
+        try std.testing.expect(!got.overflowed);
+    }
+}
+
+test "parseSelection: rechaza selecciones mayores que su capacidad" {
+    var flags: [sel_max + 1]Risk = undefined;
+    for (&flags) |*flag| flag.* = .{ .protected = false, .active = false };
+
+    var malformed = Selection{};
+    malformed.len = sel_max + 1;
+    try std.testing.expectEqual(@as(usize, 0), malformed.slice().len);
+
+    const at_limit = parseSelection("1-512", flags.len, &flags);
+    try std.testing.expect(!at_limit.overflowed);
+    try std.testing.expectEqual(@as(usize, sel_max), at_limit.len);
+    for (at_limit.slice(), 0..) |idx, expected| {
+        try std.testing.expectEqual(expected, idx);
+        try std.testing.expect(idx < flags.len);
+    }
+
+    flags[sel_max].protected = true;
+    const filtered_to_limit = parseSelection("safe", flags.len, &flags);
+    try std.testing.expect(!filtered_to_limit.overflowed);
+    try std.testing.expectEqual(@as(usize, sel_max), filtered_to_limit.len);
+    flags[sel_max].protected = false;
+
+    for ([_][]const u8{ "all", "todo", "safe", "seguros", "1-513" }) |input| {
+        const got = parseSelection(input, flags.len, &flags);
+        try std.testing.expect(got.overflowed);
+        try std.testing.expectEqual(@as(usize, sel_max), got.len);
+        try std.testing.expectEqual(@as(usize, 0), got.slice().len);
     }
 }
 
@@ -528,17 +573,32 @@ pub fn run(io: std.Io, gpa: Allocator, home: []const u8, opts: Options) u8 {
     var selection: []const usize = &.{};
     if (opts.force) {
         const chosen = parseSelection("safe", flags.len, flags);
+        if (chosen.overflowed) {
+            W.s(io, "\n  error: demasiadas caches seleccionadas (máximo 512); no se borró nada\n");
+            return 2;
+        }
         const own = gpa.dupe(usize, chosen.slice()) catch return 2;
         selection = own;
     } else {
         var buf2: [128]u8 = undefined;
         const chosen = parseSelection(readLine(io, &buf2), flags.len, flags);
+        if (chosen.overflowed) {
+            W.s(io, "\n  error: demasiadas caches seleccionadas (máximo 512); no se borró nada\n");
+            return 2;
+        }
         if (chosen.len == 0) {
             W.s(io, "\n  cancelado: no se borró nada\n");
             return 1;
         }
         const own = gpa.dupe(usize, chosen.slice()) catch return 2;
         selection = own;
+    }
+
+    for (selection) |idx| {
+        if (idx >= list.items.len) {
+            W.s(io, "\n  error: selección de cache inválida; no se borró nada\n");
+            return 2;
+        }
     }
 
     // --- confirmacion final, con la seleccion ya hecha ---
