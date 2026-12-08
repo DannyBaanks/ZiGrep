@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 const IoUring = linux.IoUring;
 const search = @import("search.zig");
 const scan = @import("scan.zig");
+const vfs = @import("vfs.zig");
 
 const kamikaze = @import("kamikaze.zig");
 const uring = @import("uring.zig");
@@ -83,7 +84,7 @@ pub const UringScanner = struct {
         gpa: Allocator,
         searcher: *const search.Searcher,
         dir_path: []const u8,
-        file_names: []const [:0]const u8,
+        files: []const vfs.QueuedFile,
         show_path: bool,
         mode: scan.Mode,
         binary: bool,
@@ -91,7 +92,7 @@ pub const UringScanner = struct {
         out: *std.ArrayList(u8),
     ) !uring.UringBatchResult {
         var result = uring.UringBatchResult{};
-        const count = @min(file_names.len, BATCH_SIZE);
+        const count = @min(files.len, BATCH_SIZE);
         if (count == 0) return result;
         const context_mode = mode == .lines and (config.before_context > 0 or config.after_context > 0);
 
@@ -110,14 +111,23 @@ pub const UringScanner = struct {
         // 1. Open files and enqueue asynchronous reads into io_uring:
         var i: usize = 0;
         while (i < count) : (i += 1) {
-            const fname = file_names[i];
+            const file_task = files[i];
+            const fname = file_task.name;
             const p_buf = &self.path_storage[i];
             const full_p: [:0]const u8 = kamikaze.formatPathBuf(p_buf, dir_path, fname) orelse continue;
             self.path_slices[i] = full_p;
 
-            const rc = linux.openat(linux.AT.FDCWD, full_p, .{ .CLOEXEC = true }, 0);
+            const rc = linux.openat(linux.AT.FDCWD, full_p, .{
+                .CLOEXEC = true,
+                .NOFOLLOW = file_task.policy.expected_identity != null and !file_task.policy.follow_final_symlink,
+            }, 0);
+            if (linux.errno(rc) != .SUCCESS) {
+                self.open_fds[i] = -1;
+                continue;
+            }
             const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
-            if (fd < 0) {
+            if (!vfs.openedIdentityMatches(fd, file_task.policy)) {
+                _ = linux.close(fd);
                 self.open_fds[i] = -1;
                 continue;
             }
@@ -169,7 +179,7 @@ pub const UringScanner = struct {
                     // cuenta UNA vez. Antes se sumaba el primer trozo del
                     // anillo y se descartaba el resto: --stats mentía a la baja
                     // justo en frío, que es donde se usa el uring.
-                    const fs = scan.scanFile(io, gpa, searcher, path, show_path, mode, binary, config, out, null, null);
+                    const fs = scan.scanFileVerified(io, gpa, searcher, path, files[slot_idx].policy, show_path, mode, binary, config, out, null, null);
                     if (context_mode and !config.json) scan.insertGroupSeparator(out, gpa, before_len);
                     result.bytes_scanned += fs.bytes;
                     const is_hit = if (mode == .files_without_match) !fs.matched else fs.matched;
@@ -228,13 +238,18 @@ test "io_uring UringScanner lifecycle and batch read" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
 
-    const names = [_][:0]const u8{ "root.zig", "main.zig" };
+    const root_meta = vfs.stat(std.testing.io, "src/root.zig", false) orelse return error.SkipZigTest;
+    const main_meta = vfs.stat(std.testing.io, "src/main.zig", false) orelse return error.SkipZigTest;
+    const files = [_]vfs.QueuedFile{
+        .{ .name = "root.zig", .policy = .{ .expected_identity = root_meta.identity, .follow_final_symlink = false } },
+        .{ .name = "main.zig", .policy = .{ .expected_identity = main_meta.identity, .follow_final_symlink = false } },
+    };
     const res = try scanner.scanAsyncBatch(
         std.testing.io,
         gpa,
         &searcher,
         "src",
-        &names,
+        &files,
         true,
         .lines,
         false,

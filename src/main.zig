@@ -475,6 +475,7 @@ const Slot = struct {
 const Ctx = struct {
     io: std.Io,
     files: []const [:0]const u8,
+    open_policies: []const vfs.OpenPolicy,
     slots: []Slot,
     searcher: *const search.Searcher,
     mode: Mode,
@@ -544,11 +545,12 @@ fn scanOne(ctx: *Ctx, idx: usize, scratch: ?[]u8) void {
         return;
     }
 
-    const res = scan.scanFile(
+    const res = scan.scanFileVerified(
         ctx.io,
         ctx.gpa,
         ctx.searcher,
         ctx.files[idx],
+        ctx.open_policies[idx],
         ctx.show_path,
         ctx.mode,
         ctx.binary,
@@ -2787,6 +2789,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     loadExcludeFrom(init.io, arena, &filter_engine, &opts);
 
     var files: std.ArrayList([:0]const u8) = .empty;
+    var open_policies: std.ArrayList(vfs.OpenPolicy) = .empty;
     for (valid_operands.items) |op| {
         const info = vfs.statFile(init.io, op, .{}) catch |err| {
             if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, @errorName(err) });
@@ -2794,12 +2797,26 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             continue;
         };
         if (info.kind == .directory) {
-            walk.walk(init.io, arena, &.{op}, &files, &filter_engine, opts.nav_plan, opts.max_depth, opts.max_filesize) catch |err| {
+            walk.walk(init.io, arena, &.{op}, &files, &open_policies, &filter_engine, opts.nav_plan, opts.max_depth, opts.max_filesize) catch |err| {
                 if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, walkErrName(err) });
                 had_error = true;
             };
         } else if (info.kind == .file) {
+            const metadata = vfs.stat(init.io, op, true) orelse {
+                if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, eName(.IO) });
+                had_error = true;
+                continue;
+            };
             files.append(arena, op) catch {
+                if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, eName(.NOMEM) });
+                had_error = true;
+                continue;
+            };
+            open_policies.append(arena, .{
+                .expected_identity = metadata.identity,
+                .follow_final_symlink = true,
+            }) catch {
+                _ = files.pop();
                 if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, eName(.NOMEM) });
                 had_error = true;
             };
@@ -2845,6 +2862,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     var ctx: Ctx = .{
         .io = init.io,
         .files = files.items,
+        .open_policies = open_policies.items,
         .slots = slots,
         .searcher = &searcher,
         .mode = opts.mode,
