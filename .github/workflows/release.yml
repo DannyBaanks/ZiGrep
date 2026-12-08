@@ -28,9 +28,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Setup Zig 0.16.0
-        run: |
-          curl -sSL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz | sudo tar -xJ -C /usr/local
-          echo "/usr/local/zig-x86_64-linux-0.16.0" >> $GITHUB_PATH
+        run: bash .github/toolchains/install-zig-linux.sh
 
       - name: Verify toolchain
         run: zig version
