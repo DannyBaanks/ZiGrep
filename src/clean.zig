@@ -393,10 +393,14 @@ fn deleteTree(dir: *vfs.AnchoredDir) bool {
                 const child_complete = deleteTree(&child);
                 child.close();
                 if (!child_complete) complete = false;
-                dir.deleteDir(e.name) catch complete = false;
+                dir.deleteDir(e.name) catch {
+                    complete = false;
+                };
             },
             .file => {
-                dir.deleteFile(e.name) catch complete = false;
+                dir.deleteFile(e.name) catch {
+                    complete = false;
+                };
             },
             // Preserve the existing policy of never deleting symlinks or
             // special entries; importantly, they are never opened either.
@@ -743,9 +747,9 @@ test "cache cleanup stays on the reviewed directory after a symlink swap" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(io, "approved");
+    try tmp.dir.createDir(io, "approved", .default_dir);
     try tmp.dir.writeFile(io, .{ .sub_path = "approved/cache.bin", .data = "cache" });
-    try tmp.dir.createDir(io, "outside");
+    try tmp.dir.createDir(io, "outside", .default_dir);
     try tmp.dir.writeFile(io, .{ .sub_path = "outside/keep.txt", .data = "keep" });
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -756,7 +760,7 @@ test "cache cleanup stays on the reviewed directory after a symlink swap" {
         opened.parent.close();
     }
 
-    try tmp.dir.rename(io, "approved", tmp.dir, "reviewed");
+    try tmp.dir.rename("approved", tmp.dir, "reviewed", io);
     try tmp.dir.symLink(io, "outside", "approved", .{});
 
     try std.testing.expect(deleteTree(&opened.dir));
@@ -770,7 +774,7 @@ test "cache cleanup refuses a symlink target root" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(io, "outside");
+    try tmp.dir.createDir(io, "outside", .default_dir);
     try tmp.dir.symLink(io, "outside", ".zig-cache", .{});
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -782,8 +786,8 @@ test "cache cleanup still removes an ordinary cache tree" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(io, "ordinary");
-    try tmp.dir.createDir(io, "ordinary/nested");
+    try tmp.dir.createDir(io, "ordinary", .default_dir);
+    try tmp.dir.createDir(io, "ordinary/nested", .default_dir);
     try tmp.dir.writeFile(io, .{ .sub_path = "ordinary/nested/cache.bin", .data = "cache" });
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;

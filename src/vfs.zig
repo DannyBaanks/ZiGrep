@@ -17,9 +17,41 @@ pub const Entry = struct {
     kind: EntryKind,
 };
 
+/// Stable Linux identity captured relative to an already-open directory.
+/// Device plus inode is required: inode numbers alone can repeat across
+/// mounts. Other platforms leave identities unavailable and keep using their
+/// native filesystem APIs.
+pub const FileIdentity = struct {
+    device_major: u32,
+    device_minor: u32,
+    inode: u64,
+
+    pub fn eql(a: FileIdentity, b: FileIdentity) bool {
+        return a.device_major == b.device_major and
+            a.device_minor == b.device_minor and
+            a.inode == b.inode;
+    }
+};
+
+/// How a queued pathname must resolve when it is eventually reopened.
+/// Explicit operands may keep following their final symlink, but descendants
+/// discovered during traversal never do. Both forms validate the opened
+/// descriptor against the identity captured before the pathname was queued.
+pub const OpenPolicy = struct {
+    expected_identity: ?FileIdentity = null,
+    follow_final_symlink: bool = true,
+};
+
+pub const QueuedFile = struct {
+    name: [:0]const u8,
+    policy: OpenPolicy,
+    size: u64 = 0,
+};
+
 pub const Metadata = struct {
     kind: EntryKind,
     size: u64,
+    identity: ?FileIdentity = null,
 };
 
 pub const Error = error{
@@ -69,13 +101,29 @@ pub const DirStream = struct {
     },
 
     pub fn open(io: std.Io, path: [:0]const u8) Error!DirStream {
+        return openWithPolicy(io, path, .{});
+    }
+
+    pub fn openWithPolicy(io: std.Io, path: [:0]const u8, policy: OpenPolicy) Error!DirStream {
         if (builtin.os.tag == .linux) {
             const linux = std.os.linux;
-            const rc = linux.openat(linux.AT.FDCWD, path, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+            const rc = linux.openat(linux.AT.FDCWD, path, .{
+                .DIRECTORY = true,
+                .CLOEXEC = true,
+                .NOFOLLOW = policy.expected_identity != null and !policy.follow_final_symlink,
+            }, 0);
             if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
             const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
+            if (!openedIdentityMatches(fd, policy)) {
+                _ = linux.close(fd);
+                return error.OpenFailed;
+            }
             return .{ .io = io, .state = .{ .linux = .{ .fd = fd } } };
         }
+
+        // Identities are currently produced only by the Linux statx path, so
+        // a non-null value here cannot be verified safely on another host.
+        if (policy.expected_identity != null) return error.OpenFailed;
 
         var root_buffer: [5:0]u8 = undefined;
         const open_path = normalizedDriveRoot(path, &root_buffer) orelse path;
@@ -87,6 +135,27 @@ pub const DirStream = struct {
                 .iterator = std.Io.Dir.iterateAssumeFirstIteration(dir),
             } },
         };
+    }
+
+    /// Metadata for an entry resolved relative to this already-open
+    /// directory. On Linux this avoids re-resolving the mutable parent path
+    /// between enumeration and identity capture.
+    pub fn statEntry(self: *DirStream, name: []const u8, follow_symlinks: bool) ?Metadata {
+        switch (self.state) {
+            .linux => |state| return statAtLinux(state.fd, name, follow_symlinks),
+            .portable => |state| {
+                const info = state.dir.statFile(self.io, name, .{ .follow_symlinks = follow_symlinks }) catch return null;
+                return .{
+                    .kind = switch (info.kind) {
+                        .file => .file,
+                        .directory => .directory,
+                        .sym_link => .symlink,
+                        else => .other,
+                    },
+                    .size = info.size,
+                };
+            },
+        }
     }
 
     pub fn close(self: *DirStream) void {
@@ -173,7 +242,7 @@ pub const AnchoredDir = struct {
     pub fn openChild(self: *const AnchoredDir, name: []const u8) Error!AnchoredDir {
         const dir = self.dir.openDir(self.io, name, .{
             .iterate = true,
-            .no_follow = true,
+            .follow_symlinks = false,
         }) catch return error.OpenFailed;
         return .{ .io = self.io, .dir = dir };
     }
@@ -191,32 +260,61 @@ pub const AnchoredDir = struct {
     }
 };
 
+fn identityFromStatx(stx: *const std.os.linux.Statx) FileIdentity {
+    return .{
+        .device_major = stx.dev_major,
+        .device_minor = stx.dev_minor,
+        .inode = stx.ino,
+    };
+}
+
+fn statAtLinux(dir_fd: i32, path: []const u8, follow_symlinks: bool) ?Metadata {
+    const linux = std.os.linux;
+    // NUL-terminate on the stack: page_allocator.dupeZ cost an mmap and a
+    // munmap per call. Paths too long for the buffer fall back to it.
+    var buf: [linux.PATH_MAX]u8 = undefined;
+    var heap_z: ?[:0]u8 = null;
+    defer if (heap_z) |h| std.heap.page_allocator.free(h);
+    const path_z: [:0]const u8 = if (path.len < buf.len) blk: {
+        @memcpy(buf[0..path.len], path);
+        buf[path.len] = 0;
+        break :blk buf[0..path.len :0];
+    } else blk: {
+        heap_z = std.heap.page_allocator.dupeZ(u8, path) catch return null;
+        break :blk heap_z.?;
+    };
+    var stx: linux.Statx = undefined;
+    const flags: u32 = if (follow_symlinks) 0 else @intCast(linux.AT.SYMLINK_NOFOLLOW);
+    if (linux.errno(linux.statx(dir_fd, path_z, flags, .{
+        .TYPE = true,
+        .SIZE = true,
+        .INO = true,
+    }, &stx)) != .SUCCESS) return null;
+    const mode = stx.mode & linux.S.IFMT;
+    return .{
+        .kind = if (mode == linux.S.IFDIR) .directory else if (mode == linux.S.IFREG) .file else if (mode == linux.S.IFLNK) .symlink else .other,
+        .size = stx.size,
+        .identity = identityFromStatx(&stx),
+    };
+}
+
+/// Verifies the object behind an opened Linux descriptor. `AT_EMPTY_PATH`
+/// makes statx operate on the descriptor itself, leaving no pathname lookup
+/// for an attacker to race after open.
+pub fn openedIdentityMatches(fd: i32, policy: OpenPolicy) bool {
+    const expected = policy.expected_identity orelse return true;
+    if (builtin.os.tag != .linux) return false;
+
+    const linux = std.os.linux;
+    var stx: linux.Statx = undefined;
+    const at_empty_path: u32 = 0x1000;
+    if (linux.errno(linux.statx(fd, "", at_empty_path, .{ .INO = true }, &stx)) != .SUCCESS) return false;
+    return expected.eql(identityFromStatx(&stx));
+}
+
 pub fn stat(io: std.Io, path: []const u8, follow_symlinks: bool) ?Metadata {
     if (builtin.os.tag == .linux) {
-        const linux = std.os.linux;
-        // NUL-terminate on the stack: page_allocator.dupeZ cost an mmap and a
-        // munmap per call. Paths too long for the buffer fall back to it.
-        var buf: [linux.PATH_MAX]u8 = undefined;
-        var heap_z: ?[:0]u8 = null;
-        defer if (heap_z) |h| std.heap.page_allocator.free(h);
-        const path_z: [:0]const u8 = if (path.len < buf.len) blk: {
-            @memcpy(buf[0..path.len], path);
-            buf[path.len] = 0;
-            break :blk buf[0..path.len :0];
-        } else blk: {
-            heap_z = std.heap.page_allocator.dupeZ(u8, path) catch return null;
-            break :blk heap_z.?;
-        };
-        var stx: linux.Statx = undefined;
-        const flags: u32 = if (follow_symlinks) 0 else @intCast(linux.AT.SYMLINK_NOFOLLOW);
-        // SIZE is requested because `.size` below reads it: with TYPE alone
-        // the kernel is not obliged to fill it (it happens to, on Linux).
-        if (linux.errno(linux.statx(linux.AT.FDCWD, path_z, flags, .{ .TYPE = true, .SIZE = true }, &stx)) != .SUCCESS) return null;
-        const mode = stx.mode & linux.S.IFMT;
-        return .{
-            .kind = if (mode == linux.S.IFDIR) .directory else if (mode == linux.S.IFREG) .file else if (mode == linux.S.IFLNK) .symlink else .other,
-            .size = stx.size,
-        };
+        return statAtLinux(std.os.linux.AT.FDCWD, path, follow_symlinks);
     }
 
     const info = statFile(io, path, .{ .follow_symlinks = follow_symlinks }) catch return null;
@@ -257,6 +355,25 @@ test "vfs: open and read current directory" {
     }
     try std.testing.expect(found_src);
     try std.testing.expect(count > 0);
+}
+
+test "vfs: queued directory identity is enforced" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const metadata = stat(std.testing.io, "src", false) orelse return error.SkipZigTest;
+    const identity = metadata.identity orelse return error.SkipZigTest;
+    var verified = try DirStream.openWithPolicy(std.testing.io, "src", .{
+        .expected_identity = identity,
+        .follow_final_symlink = false,
+    });
+    verified.close();
+
+    var wrong_identity = identity;
+    wrong_identity.inode +%= 1;
+    try std.testing.expectError(error.OpenFailed, DirStream.openWithPolicy(std.testing.io, "src", .{
+        .expected_identity = wrong_identity,
+        .follow_final_symlink = false,
+    }));
 }
 
 test "vfs: native path joining" {

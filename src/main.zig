@@ -475,6 +475,7 @@ const Slot = struct {
 const Ctx = struct {
     io: std.Io,
     files: []const [:0]const u8,
+    open_policies: []const vfs.OpenPolicy,
     slots: []Slot,
     searcher: *const search.Searcher,
     mode: Mode,
@@ -544,11 +545,12 @@ fn scanOne(ctx: *Ctx, idx: usize, scratch: ?[]u8) void {
         return;
     }
 
-    const res = scan.scanFile(
+    const res = scan.scanFileVerified(
         ctx.io,
         ctx.gpa,
         ctx.searcher,
         ctx.files[idx],
+        ctx.open_policies[idx],
         ctx.show_path,
         ctx.mode,
         ctx.binary,
@@ -853,30 +855,30 @@ fn loadExcludeFrom(io: std.Io, arena: Allocator, filter_engine: *filter.FilterEn
     }
 }
 
+const pre_max_stdout_bytes: usize = 64 << 20;
+const pre_max_stderr_bytes: usize = 1 << 20;
+const pre_timeout_ms: u64 = 30_000;
+
 /// Runs the `--pre` command for `path` and returns its stdout, or null when
-/// the command failed (the file is then skipped, like rg).
+/// the command failed (the file is then skipped, like rg). Both captured
+/// streams and the child's lifetime are bounded: a file-sensitive
+/// preprocessor must not be able to exhaust the scanner or block it forever.
 fn runPre(gpa: Allocator, io: std.Io, allocator: Allocator, template: []const u8, path: []const u8) ?[]const u8 {
     const argv = (expandExecArgv(allocator, template, path) catch return null) orelse return null;
-    var child = std.process.spawn(io, .{
+    const result = std.process.run(gpa, io, .{
         .argv = argv.slice(),
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
+        // `run` services stdout and stderr concurrently. The deadline also
+        // bounds a child after either capture reaches its limit and stops
+        // draining, while `run` owns terminating and reaping that child.
+        .stdout_limit = std.Io.Limit.limited(pre_max_stdout_bytes),
+        .stderr_limit = std.Io.Limit.limited(pre_max_stderr_bytes),
+        .timeout = .{ .duration = .{
+            .raw = .fromMilliseconds(@intCast(pre_timeout_ms)),
+            .clock = .awake,
+        } },
     }) catch return null;
-    // Read the pipe to EOF: `std.process` needs us to drain it before wait.
-    var out: std.ArrayList(u8) = .empty;
-    var chunk: [64 * 1024]u8 = undefined;
-    const so = child.stdout.?;
-    while (true) {
-        const n = so.readStreaming(io, &.{chunk[0..]}) catch break;
-        if (n == 0) break;
-        out.appendSlice(gpa, chunk[0..n]) catch break;
-    }
-    _ = child.wait(io) catch {
-        out.deinit(gpa);
-        return null;
-    };
-    return out.items;
+    gpa.free(result.stderr);
+    return result.stdout;
 }
 
 /// `--pre-glob` decides whether a file goes through --pre. rg uses its glob
@@ -2787,6 +2789,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     loadExcludeFrom(init.io, arena, &filter_engine, &opts);
 
     var files: std.ArrayList([:0]const u8) = .empty;
+    var open_policies: std.ArrayList(vfs.OpenPolicy) = .empty;
     for (valid_operands.items) |op| {
         const info = vfs.statFile(init.io, op, .{}) catch |err| {
             if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, @errorName(err) });
@@ -2794,12 +2797,26 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             continue;
         };
         if (info.kind == .directory) {
-            walk.walk(init.io, arena, &.{op}, &files, &filter_engine, opts.nav_plan, opts.max_depth, opts.max_filesize) catch |err| {
+            walk.walk(init.io, arena, &.{op}, &files, &open_policies, &filter_engine, opts.nav_plan, opts.max_depth, opts.max_filesize) catch |err| {
                 if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, walkErrName(err) });
                 had_error = true;
             };
         } else if (info.kind == .file) {
+            const metadata = vfs.stat(init.io, op, true) orelse {
+                if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, eName(.IO) });
+                had_error = true;
+                continue;
+            };
             files.append(arena, op) catch {
+                if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, eName(.NOMEM) });
+                had_error = true;
+                continue;
+            };
+            open_policies.append(arena, .{
+                .expected_identity = metadata.identity,
+                .follow_final_symlink = true,
+            }) catch {
+                _ = files.pop();
                 if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, eName(.NOMEM) });
                 had_error = true;
             };
@@ -2845,6 +2862,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     var ctx: Ctx = .{
         .io = init.io,
         .files = files.items,
+        .open_policies = open_policies.items,
         .slots = slots,
         .searcher = &searcher,
         .mode = opts.mode,
