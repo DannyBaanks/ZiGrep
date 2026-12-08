@@ -339,9 +339,9 @@ fn emitMatches(
     line_start: usize,
     line: []const u8,
 ) Allocator.Error!void {
-    var from: usize = 0;
-    while (from <= line.len) {
-        const m = searcher.matchSpan(line, from) orelse break;
+    var matches = try searcher.spanIterator(gpa, line, 0);
+    defer matches.deinit();
+    while (matches.next()) |m| {
         if (m.end > m.start) {
             if (cfg.json) {
                 try out_json.emitLineEvent(out, gpa, .{
@@ -353,7 +353,6 @@ fn emitMatches(
                     .kind = .occurrence,
                     .text = if (cfg.replace) |rep| rep else line[m.start..m.end],
                 });
-                from = m.end;
                 continue;
             }
             // `-b -o`: grep prints the offset of the MATCH, absolute in the
@@ -363,7 +362,6 @@ fn emitMatches(
             try out.appendSlice(gpa, if (cfg.replace) |rep| rep else line[m.start..m.end]);
             try out.append(gpa, out_sep);
         }
-        from = if (m.end == m.start) m.start + 1 else m.end;
     }
 }
 
@@ -389,11 +387,13 @@ fn emitReplacedLine(
     if (cfg.json) {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(gpa);
+        var matches = try searcher.spanIterator(gpa, line, 0);
+        defer matches.deinit();
         var from: usize = 0;
-        while (from <= line.len) {
-            const m = searcher.matchSpan(line, from) orelse break;
+        var first: ?Match = null;
+        while (matches.next()) |m| {
+            if (first == null) first = m;
             if (m.end == m.start) {
-                from = m.start + 1;
                 continue;
             }
             try buf.appendSlice(gpa, line[from..m.start]);
@@ -406,7 +406,7 @@ fn emitReplacedLine(
             .line_no = line_no,
             .line_start = line_start,
             .line_bytes = line,
-            .span = searcher.matchSpan(line, 0),
+            .span = first,
             .kind = .match,
             .text = buf.items,
         });
@@ -414,11 +414,11 @@ fn emitReplacedLine(
     }
     const off: ?usize = if (cfg.byte_offset) line_start else null;
     try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', line_no, cfg.null_filename, cfg.color, off);
+    var matches = try searcher.spanIterator(gpa, line, 0);
+    defer matches.deinit();
     var from: usize = 0;
-    while (from <= line.len) {
-        const m = searcher.matchSpan(line, from) orelse break;
+    while (matches.next()) |m| {
         if (m.end == m.start) {
-            from = m.start + 1;
             continue;
         }
         try out.appendSlice(gpa, line[from..m.start]);
@@ -497,18 +497,25 @@ fn emitLineSpanned(
     show_path: bool,
     line_no: usize,
     line: []const u8,
-    column_override: ?usize,
+    span_override: ?Match,
     line_start: usize,
 ) Allocator.Error!void {
-    var first: ?Match = null;
-    if (cfg.column) first = searcher.matchSpan(line, 0);
+    var span_iter: ?search.SpanIterator = null;
+    defer if (span_iter) |*it| it.deinit();
+    var first = span_override;
+    var first_from_iter = false;
+    if (first == null and (cfg.column or cfg.json)) {
+        span_iter = try searcher.spanIterator(gpa, line, 0);
+        first = span_iter.?.next();
+        first_from_iter = true;
+    }
     if (cfg.json) {
         try out_json.emitLineEvent(out, gpa, .{
             .path = path,
             .line_no = line_no,
             .line_bytes = line,
             .line_start = line_start,
-            .span = first orelse searcher.matchSpan(line, 0),
+            .span = first,
             .kind = .match,
             .text = line,
             .inverted = cfg.invert,
@@ -528,9 +535,9 @@ fn emitLineSpanned(
         if (cfg.color) try out.appendSlice(gpa, color_off);
         try out.append(gpa, ':');
     }
-    if (column_override) |col| {
+    if (span_override) |m| {
         var cbuf: [24]u8 = undefined;
-        const c = std.fmt.bufPrint(&cbuf, "{d}:", .{col + 1}) catch unreachable;
+        const c = std.fmt.bufPrint(&cbuf, "{d}:", .{m.start + 1}) catch unreachable;
         try out.appendSlice(gpa, c);
     } else if (first) |m| {
         var cbuf: [24]u8 = undefined;
@@ -542,11 +549,12 @@ fn emitLineSpanned(
         try out.append(gpa, out_sep);
         return;
     }
+    if (span_iter == null) span_iter = try searcher.spanIterator(gpa, line, 0);
     var from: usize = 0;
-    while (from < line.len) {
-        const m = searcher.matchSpan(line, from) orelse break;
+    var current = if (first_from_iter) first else span_iter.?.next();
+    while (current) |m| {
+        current = span_iter.?.next();
         if (m.end == m.start) {
-            from = m.start + 1;
             continue;
         }
         try out.appendSlice(gpa, line[from..m.start]);
@@ -646,11 +654,10 @@ fn scanBufferLines(
             if (mode == .quiet or mode == .files or mode == .files_without_match) return res;
 
             if (mode == .count_matches) {
-                var from: usize = 0;
-                while (from <= line_slice.len) {
-                    const m = searcher.matchSpan(line_slice, from) orelse break;
+                var matches = try searcher.spanIterator(gpa, line_slice, 0);
+                defer matches.deinit();
+                while (matches.next()) |m| {
                     if (m.end > m.start) res.matches += 1;
-                    from = if (m.end == m.start) m.start + 1 else m.end;
                 }
             }
 
@@ -671,15 +678,10 @@ fn scanBufferLines(
                     // rg: every match on its own line, each one printing the
                     // WHOLE line with its column. That can repeat a line once
                     // per match; rg warns about exactly that.
-                    var vfrom: usize = 0;
-                    while (vfrom <= line_slice.len) {
-                        const m = searcher.matchSpan(line_slice, vfrom) orelse break;
-                        try emitLineSpanned(out, gpa, searcher, config, path, show_path, line_no, print_slice, m.start, line_start);
-                        if (m.end == m.start) {
-                            vfrom = m.start + 1;
-                        } else {
-                            vfrom = m.end;
-                        }
+                    var matches = try searcher.spanIterator(gpa, line_slice, 0);
+                    defer matches.deinit();
+                    while (matches.next()) |m| {
+                        try emitLineSpanned(out, gpa, searcher, config, path, show_path, line_no, print_slice, m, line_start);
                         if (m.end <= m.start) break;
                     }
                 } else if (spans and (config.only_matching or config.replace != null)) {
@@ -1076,11 +1078,10 @@ pub fn scanBuffer(
             // The fast path reports one line per match, but `--count-matches`
             // counts MATCHES: every match of the line has to be counted.
             const line_slice = data[line_start..line_end];
-            var from: usize = 0;
-            while (from <= line_slice.len) {
-                const mm = searcher.matchSpan(line_slice, from) orelse break;
+            var matches = try searcher.spanIterator(gpa, line_slice, 0);
+            defer matches.deinit();
+            while (matches.next()) |mm| {
                 if (mm.end > mm.start) res.matches += 1;
-                from = if (mm.end == mm.start) mm.start + 1 else mm.end;
             }
         }
         if (mode == .lines) {
@@ -2163,6 +2164,26 @@ test "scanBuffer: --count-matches counts MATCHES, not lines" {
         const br = try scanBuffer(std.testing.allocator, data, &searcher, "f.txt", true, .count_matches, .{ .only_matching = true }, &out);
         try std.testing.expectEqual(@as(usize, 3), br.matches);
     }
+}
+
+test "scanBuffer: span modes reuse adversarial regex boundaries" {
+    // `a.*z` remains live through the whole record while `a` accepts at each
+    // byte. All span-producing modes must preserve those four matches without
+    // replaying the remaining suffix for every occurrence.
+    const searcher = try search.build(std.heap.page_allocator, &.{"a.*z|a"}, .{});
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+
+    _ = try scanBuffer(std.testing.allocator, "aaaa\n", &searcher, "f", false, .lines, .{ .only_matching = true }, &out);
+    try std.testing.expectEqualStrings("a\na\na\na\n", out.items);
+
+    out.clearRetainingCapacity();
+    const counted = try scanBuffer(std.testing.allocator, "aaaa\n", &searcher, "f", false, .count_matches, .{}, &out);
+    try std.testing.expectEqual(@as(usize, 4), counted.matches);
+
+    out.clearRetainingCapacity();
+    _ = try scanBuffer(std.testing.allocator, "aaaa\n", &searcher, "f", false, .lines, .{ .replace = "X" }, &out);
+    try std.testing.expectEqualStrings("XXXX\n", out.items);
 }
 
 test "scanBuffer: -z makes NUL the RECORD separator, not the field separator" {
