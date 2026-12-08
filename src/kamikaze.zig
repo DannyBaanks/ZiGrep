@@ -47,7 +47,7 @@ pub const max_threads: usize = 1024;
 /// A cluster of regular files within a single directory.
 pub const DirectoryBatch = struct {
     dir_path: [:0]const u8,
-    file_names: []const [:0]const u8,
+    files: []const vfs.QueuedFile,
     batch_idx: usize,
 };
 
@@ -100,6 +100,7 @@ pub const SpinLock = struct {
 /// A directory scheduled for exploration by a Scout worker.
 pub const DirTask = struct {
     path: [:0]const u8,
+    policy: vfs.OpenPolicy = .{},
     depth: usize = 0,
     /// Ignore rules in force at this directory's parent (immutable chain,
     /// shared between threads). The scout adds the directory's own files.
@@ -127,8 +128,8 @@ pub const WorkPool = struct {
         self.dir_queue.deinit(self.gpa);
         for (self.batch_queue.items) |b| {
             self.gpa.free(b.dir_path);
-            for (b.file_names) |f| self.gpa.free(f);
-            self.gpa.free(b.file_names);
+            for (b.files) |f| self.gpa.free(f.name);
+            self.gpa.free(b.files);
         }
         self.batch_queue.deinit(self.gpa);
     }
@@ -137,22 +138,22 @@ pub const WorkPool = struct {
         self.aborted.store(true, .release);
     }
 
-    pub fn pushRoot(self: *WorkPool, root: [:0]const u8, ign: ?*const filter.IgnoreNode) Allocator.Error!void {
+    pub fn pushRoot(self: *WorkPool, root: [:0]const u8, policy: vfs.OpenPolicy, ign: ?*const filter.IgnoreNode) Allocator.Error!void {
         self.lock.lock();
         defer self.lock.unlock();
         const copy = try self.gpa.dupeZ(u8, root);
-        try self.dir_queue.append(self.gpa, .{ .path = copy, .depth = 0, .ign = ign });
+        try self.dir_queue.append(self.gpa, .{ .path = copy, .policy = policy, .depth = 0, .ign = ign });
         self.dirs_in_flight += 1;
     }
 
-    pub fn pushSingleFile(self: *WorkPool, file_path: [:0]const u8) Allocator.Error!void {
+    pub fn pushSingleFile(self: *WorkPool, file_path: [:0]const u8, policy: vfs.OpenPolicy) Allocator.Error!void {
         self.lock.lock();
         defer self.lock.unlock();
-        const single_files = try self.gpa.alloc([:0]const u8, 1);
-        single_files[0] = try self.gpa.dupeZ(u8, file_path);
+        const single_files = try self.gpa.alloc(vfs.QueuedFile, 1);
+        single_files[0] = .{ .name = try self.gpa.dupeZ(u8, file_path), .policy = policy };
         const b = DirectoryBatch{
             .dir_path = try self.gpa.dupeZ(u8, "."),
-            .file_names = single_files,
+            .files = single_files,
             .batch_idx = 0,
         };
         try self.batch_queue.append(self.gpa, b);
@@ -198,19 +199,17 @@ pub const WorkPool = struct {
     pub fn pushScoutResults(
         self: *WorkPool,
         batch: ?DirectoryBatch,
-        subdirs: []const [:0]const u8,
-        depth: usize,
-        ign: ?*const filter.IgnoreNode,
+        subdirs: []const DirTask,
     ) Allocator.Error!void {
         self.lock.lock();
         defer self.lock.unlock();
         if (self.aborted.load(.acquire)) {
             if (batch) |b| {
                 self.gpa.free(b.dir_path);
-                for (b.file_names) |f| self.gpa.free(f);
-                self.gpa.free(b.file_names);
+                for (b.files) |f| self.gpa.free(f.name);
+                self.gpa.free(b.files);
             }
-            for (subdirs) |sd| self.gpa.free(sd);
+            for (subdirs) |sd| self.gpa.free(sd.path);
             return;
         }
 
@@ -220,7 +219,7 @@ pub const WorkPool = struct {
         }
 
         for (subdirs) |sd| {
-            try self.dir_queue.append(self.gpa, .{ .path = sd, .depth = depth + 1, .ign = ign });
+            try self.dir_queue.append(self.gpa, sd);
             self.dirs_in_flight += 1;
         }
     }
@@ -301,6 +300,7 @@ fn flushToStdout(io: std.Io, bytes: []const u8) void {
 fn scoutDirConcurrent(
     ctx: *KamikazeContext,
     dir: [:0]const u8,
+    open_policy: vfs.OpenPolicy,
     depth: usize,
     parent_ign: ?*const filter.IgnoreNode,
 ) Allocator.Error!void {
@@ -313,28 +313,28 @@ fn scoutDirConcurrent(
         ctx.stats_mutex.unlock();
     }
 
-    var stream = vfs.DirStream.open(ctx.io, dir) catch return;
+    var stream = vfs.DirStream.openWithPolicy(ctx.io, dir, open_policy) catch return;
     defer stream.close();
 
     // Pass 1 applies every filter except the ignore files and notes which
     // ignore files the directory holds; pass 2 (below) applies the rules,
     // so a directory without ignore files costs no extra `openat`.
     var present: FilterEngine.IgnoreFiles = .none;
-    var cand_dirs: std.ArrayList([:0]const u8) = .empty;
+    var cand_dirs: std.ArrayList(vfs.QueuedFile) = .empty;
     defer {
-        for (cand_dirs.items) |d| ctx.gpa.free(d);
+        for (cand_dirs.items) |d| ctx.gpa.free(d.name);
         cand_dirs.deinit(ctx.gpa);
     }
 
-    var subdirs: std.ArrayList([:0]const u8) = .empty;
+    var subdirs: std.ArrayList(DirTask) = .empty;
     errdefer {
-        for (subdirs.items) |sd| ctx.gpa.free(sd);
+        for (subdirs.items) |sd| ctx.gpa.free(sd.path);
         subdirs.deinit(ctx.gpa);
     }
 
-    var files: std.ArrayList([:0]const u8) = .empty;
+    var files: std.ArrayList(vfs.QueuedFile) = .empty;
     errdefer {
-        for (files.items) |f| ctx.gpa.free(f);
+        for (files.items) |f| ctx.gpa.free(f.name);
         files.deinit(ctx.gpa);
     }
 
@@ -346,12 +346,12 @@ fn scoutDirConcurrent(
 
         const maybe_entry = stream.next() catch break;
         const entry = maybe_entry orelse break;
-        var kind = entry.kind;
-        if (kind == .unknown) {
-            const full_path = try joinPathSentinel(ctx.gpa, dir, entry.name);
-            defer ctx.gpa.free(full_path);
-            kind = if (vfs.stat(ctx.io, full_path, false)) |info| info.kind else .other;
-        }
+        const metadata = stream.statEntry(entry.name, false) orelse continue;
+        const kind = metadata.kind;
+        const policy: vfs.OpenPolicy = .{
+            .expected_identity = metadata.identity,
+            .follow_final_symlink = false,
+        };
 
         if (kind == .directory) {
             if (!recurse_subdirs) continue;
@@ -359,62 +359,69 @@ fn scoutDirConcurrent(
             // rg's --max-depth counts from the root, so depth 0 IS the root:
             // `--max-depth 1` never descends.
             if (ctx.max_depth != 0 and depth + 1 >= ctx.max_depth) continue;
-            try cand_dirs.append(ctx.gpa, try ctx.gpa.dupeZ(u8, entry.name));
+            try cand_dirs.append(ctx.gpa, .{
+                .name = try ctx.gpa.dupeZ(u8, entry.name),
+                .policy = policy,
+            });
         } else if (kind == .file) {
             present.note(entry.name);
             if (!scan_files) continue;
             if (ctx.filter.isFileExcludedAt(null, dir, entry.name)) continue;
-            try files.append(ctx.gpa, try ctx.gpa.dupeZ(u8, entry.name));
+            try files.append(ctx.gpa, .{
+                .name = try ctx.gpa.dupeZ(u8, entry.name),
+                .policy = policy,
+                .size = metadata.size,
+            });
         }
     }
 
     // Pass 2. A root's chain already holds its own ignore files.
     if (ctx.filter.shouldPruneMarkedDir(present, depth)) {
-        for (files.items) |f| ctx.gpa.free(f);
+        for (files.items) |f| ctx.gpa.free(f.name);
         files.deinit(ctx.gpa);
-        try ctx.pool.pushScoutResults(null, &.{}, depth, parent_ign);
+        try ctx.pool.pushScoutResults(null, &.{});
         subdirs.deinit(ctx.gpa);
         return;
     }
     const ign = if (depth == 0) parent_ign else ctx.filter.enterDirWith(ctx.io, parent_ign, dir, present);
-    for (cand_dirs.items) |name| {
-        if (FilterEngine.ignoredByRules(ign, dir, name, true)) continue;
-        try subdirs.append(ctx.gpa, try joinPathSentinel(ctx.gpa, dir, name));
+    for (cand_dirs.items) |candidate| {
+        if (FilterEngine.ignoredByRules(ign, dir, candidate.name, true)) continue;
+        try subdirs.append(ctx.gpa, .{
+            .path = try joinPathSentinel(ctx.gpa, dir, candidate.name),
+            .policy = candidate.policy,
+            .depth = depth + 1,
+            .ign = ign,
+        });
     }
     {
         var kept: usize = 0;
-        for (files.items) |name| {
-            var keep = !FilterEngine.ignoredByRules(ign, dir, name, false);
-            if (keep and ctx.max_filesize > 0) {
-                const full = try joinPathSentinel(ctx.gpa, dir, name);
-                defer ctx.gpa.free(full);
-                const meta = vfs.statFile(ctx.io, full, .{ .follow_symlinks = false }) catch null;
-                if (meta) |m| keep = m.size <= ctx.max_filesize;
-            }
+        for (files.items) |file| {
+            var keep = !FilterEngine.ignoredByRules(ign, dir, file.name, false);
+            if (keep and ctx.max_filesize > 0) keep = file.size <= ctx.max_filesize;
             if (keep) {
-                files.items[kept] = name;
+                files.items[kept] = file;
                 kept += 1;
             } else {
-                ctx.gpa.free(name);
+                ctx.gpa.free(file.name);
             }
         }
         files.shrinkRetainingCapacity(kept);
     }
 
     if (ctx.nav_plan.reverse_siblings and files.items.len > 1) {
-        std.mem.reverse([:0]const u8, files.items);
+        std.mem.reverse(vfs.QueuedFile, files.items);
     }
 
     var batch: ?DirectoryBatch = null;
     if (files.items.len > 0) {
         batch = DirectoryBatch{
             .dir_path = try ctx.gpa.dupeZ(u8, dir),
-            .file_names = try files.toOwnedSlice(ctx.gpa),
+            .files = try files.toOwnedSlice(ctx.gpa),
             .batch_idx = 0,
         };
     }
 
-    try ctx.pool.pushScoutResults(batch, subdirs.items, depth, ign);
+    try ctx.pool.pushScoutResults(batch, subdirs.items);
     subdirs.deinit(ctx.gpa);
 }
 
@@ -427,8 +434,8 @@ fn scanBatch(
 ) void {
     defer {
         ctx.gpa.free(batch.dir_path);
-        for (batch.file_names) |f| ctx.gpa.free(f);
-        ctx.gpa.free(batch.file_names);
+        for (batch.files) |f| ctx.gpa.free(f.name);
+        ctx.gpa.free(batch.files);
     }
 
     var local_matched_files: usize = 0;
@@ -442,9 +449,9 @@ fn scanBatch(
         // synchronous loop below. Measured 2026-11-12 (cold cache): sending
         // the partial batches through the ring too made synthetic 1.08-1.09x
         // slower in both run orders (evidence/perf-cheap-fixes, fix 3).
-        while (start_idx + uring.BATCH_SIZE <= batch.file_names.len) {
+        while (start_idx + uring.BATCH_SIZE <= batch.files.len) {
             if (ctx.mode == .quiet and ctx.found.load(.acquire)) return;
-            const slice = batch.file_names[start_idx .. start_idx + uring.BATCH_SIZE];
+            const slice = batch.files[start_idx .. start_idx + uring.BATCH_SIZE];
             if (u_scan.scanAsyncBatch(
                 ctx.io,
                 ctx.gpa,
@@ -476,23 +483,24 @@ fn scanBatch(
     }
 
     var path_buf: [platform.path_max]u8 = undefined;
-    for (batch.file_names[start_idx..]) |fname| {
+    for (batch.files[start_idx..]) |file_task| {
         if (ctx.mode == .quiet and ctx.found.load(.acquire)) break;
 
-        const stack_path = formatPathBuf(&path_buf, batch.dir_path, fname);
+        const stack_path = formatPathBuf(&path_buf, batch.dir_path, file_task.name);
         var heap_path: ?[:0]const u8 = null;
         const full_path: [:0]const u8 = stack_path orelse blk: {
-            heap_path = joinPathSentinel(ctx.gpa, batch.dir_path, fname) catch continue;
+            heap_path = joinPathSentinel(ctx.gpa, batch.dir_path, file_task.name) catch continue;
             break :blk heap_path.?;
         };
         defer if (heap_path) |hp| ctx.gpa.free(hp);
 
         const before_len = local_out.items.len;
-        const res = scan.scanFile(
+        const res = scan.scanFileVerified(
             ctx.io,
             ctx.gpa,
             ctx.searcher,
             full_path,
+            file_task.policy,
             ctx.show_path,
             ctx.mode,
             ctx.binary,
@@ -597,7 +605,7 @@ pub fn kamikazeWorker(ctx: *KamikazeContext) void {
         // 2. Try to pop a directory (Scout next directory)
         if (ctx.pool.popDir()) |task| {
             idle_count = 0;
-            scoutDirConcurrent(ctx, task.path, task.depth, task.ign) catch {};
+            scoutDirConcurrent(ctx, task.path, task.policy, task.depth, task.ign) catch {};
             ctx.pool.finishDir();
             ctx.gpa.free(task.path);
             continue;
@@ -621,23 +629,6 @@ pub fn kamikazeWorker(ctx: *KamikazeContext) void {
     }
 }
 
-/// Portable stat that never follows symlinks and always reports the size.
-///
-/// `vfs.stat` cannot be used for the byte budget: on Linux it asks statx for
-/// the TYPE mask only, so `stx.size` is left unset.
-fn statNoFollow(io: std.Io, path: []const u8) ?vfs.Metadata {
-    const info = vfs.statFile(io, path, .{ .follow_symlinks = false }) catch return null;
-    return .{
-        .kind = switch (info.kind) {
-            .file => .file,
-            .directory => .directory,
-            .sym_link => .symlink,
-            else => .other,
-        },
-        .size = info.size,
-    };
-}
-
 /// Zero-Spawn Fast Path for micro-trees.
 ///
 /// A micro-tree is a directory whose regular files add up to `max_bytes`
@@ -658,6 +649,7 @@ fn tryQuickTreeScan(
     gpa: Allocator,
     searcher: *const Searcher,
     root: [:0]const u8,
+    root_policy: vfs.OpenPolicy,
     filter_engine: *const FilterEngine,
     mode: Mode,
     binary: bool,
@@ -681,11 +673,15 @@ fn tryQuickTreeScan(
     const micro_max_depth: usize = 32;
 
     var dir_queue: std.ArrayList(DirTask) = .empty;
-    dir_queue.append(arena, .{ .path = root, .depth = 0, .ign = filter_engine.rootNode(root) }) catch return null;
+    dir_queue.append(arena, .{ .path = root, .policy = root_policy, .depth = 0, .ign = filter_engine.rootNode(root) }) catch return null;
 
     var dirs_visited: usize = 0;
     var total_bytes: u64 = 0;
-    var files: std.ArrayList([:0]const u8) = .empty;
+    const PathFile = struct {
+        path: [:0]const u8,
+        policy: vfs.OpenPolicy,
+    };
+    var files: std.ArrayList(PathFile) = .empty;
 
     // --- Phase 1: collect the candidate files ------------------------------
     // Every candidate is measured *before* a single byte is read: the budget
@@ -693,7 +689,7 @@ fn tryQuickTreeScan(
     // without any wasted I/O.
     while (dir_queue.items.len > 0) {
         const task = dir_queue.pop().?;
-        var stream = vfs.DirStream.open(io, task.path) catch continue;
+        var stream = vfs.DirStream.openWithPolicy(io, task.path, task.policy) catch continue;
         defer stream.close();
 
         dirs_visited += 1;
@@ -701,33 +697,39 @@ fn tryQuickTreeScan(
 
         // The directory's entries are listed first and the rules applied
         // after, so a directory without ignore files costs no extra `openat`.
-        const Entry = struct { name: []const u8, kind: vfs.EntryKind, size: u64 };
+        const Entry = struct {
+            name: [:0]const u8,
+            kind: vfs.EntryKind,
+            size: u64,
+            policy: vfs.OpenPolicy,
+        };
         var entries: std.ArrayList(Entry) = .empty;
         var present: FilterEngine.IgnoreFiles = .none;
         while (true) {
             const maybe_entry = stream.next() catch return null;
             const entry = maybe_entry orelse break;
 
-            var kind = entry.kind;
-            var size: u64 = 0;
-
-            if (kind == .unknown or kind == .file) {
-                // The size is needed for the budget, and the kind has to be
-                // confirmed: an entry can be a symlink, and symlinks are
-                // never followed (same rule as the concurrent scout).
-                const full_p = joinPathSentinel(arena, task.path, entry.name) catch return null;
-                const info = statNoFollow(io, full_p) orelse continue;
-                kind = info.kind;
-                size = info.size;
-            }
+            // Resolve every candidate relative to the open directory. d_type
+            // alone has no stable identity and can be stale after a rename.
+            const info = stream.statEntry(entry.name, false) orelse continue;
+            const kind = info.kind;
+            const size = info.size;
             if (kind == .file) present.note(entry.name);
             if (kind != .file and kind != .directory) {
                 // Symlinks, sockets, fifos and device nodes are skipped,
                 // exactly like the concurrent scout does.
                 continue;
             }
-            const name = arena.dupe(u8, entry.name) catch return null;
-            entries.append(arena, .{ .name = name, .kind = kind, .size = size }) catch return null;
+            const name = arena.dupeZ(u8, entry.name) catch return null;
+            entries.append(arena, .{
+                .name = name,
+                .kind = kind,
+                .size = size,
+                .policy = .{
+                    .expected_identity = info.identity,
+                    .follow_final_symlink = false,
+                },
+            }) catch return null;
         }
 
         if (filter_engine.shouldPruneMarkedDir(present, task.depth)) {
@@ -743,7 +745,7 @@ fn tryQuickTreeScan(
                     // root: `--max-depth 1` never descends.
                     if (max_depth != 0 and task.depth + 1 >= max_depth) continue;
                     const child_dir = joinPathSentinel(arena, task.path, e.name) catch return null;
-                    dir_queue.append(arena, .{ .path = child_dir, .depth = task.depth + 1, .ign = ign }) catch return null;
+                    dir_queue.append(arena, .{ .path = child_dir, .policy = e.policy, .depth = task.depth + 1, .ign = ign }) catch return null;
                 },
                 .file => {
                     if (filter_engine.isFileExcludedAt(ign, task.path, e.name)) continue;
@@ -752,7 +754,7 @@ fn tryQuickTreeScan(
                     total_bytes += e.size;
                     if (total_bytes > @as(u64, max_bytes)) return null;
                     const full_path = joinPathSentinel(arena, task.path, e.name) catch return null;
-                    files.append(arena, full_path) catch return null;
+                    files.append(arena, .{ .path = full_path, .policy = e.policy }) catch return null;
                 },
                 else => unreachable,
             }
@@ -771,13 +773,14 @@ fn tryQuickTreeScan(
     stats.dirs_scouted += dirs_visited;
     const context_mode = mode == .lines and (scan_config.before_context > 0 or scan_config.after_context > 0);
 
-    for (files.items) |full_path| {
+    for (files.items) |file_task| {
         const before_len = local_out.items.len;
-        const res = scan.scanFile(
+        const res = scan.scanFileVerified(
             io,
             gpa,
             searcher,
-            full_path,
+            file_task.path,
+            file_task.policy,
             show_path,
             mode,
             binary,
@@ -818,7 +821,12 @@ fn tryQuickQuietProbe(
     binary: bool,
     scan_config: scan.ScanConfig,
 ) bool {
-    var stream = vfs.DirStream.open(io, root) catch return false;
+    const root_meta = vfs.stat(io, root, true) orelse return false;
+    if (root_meta.kind != .directory) return false;
+    var stream = vfs.DirStream.openWithPolicy(io, root, .{
+        .expected_identity = root_meta.identity,
+        .follow_final_symlink = true,
+    }) catch return false;
     defer stream.close();
 
     var probed: usize = 0;
@@ -830,13 +838,8 @@ fn tryQuickQuietProbe(
     while (probed < 4) {
         const maybe_entry = stream.next() catch return false;
         const entry = maybe_entry orelse break;
-        var kind = entry.kind;
-        if (kind == .unknown) {
-            const probe_path = joinPathSentinel(gpa, root, entry.name) catch continue;
-            defer gpa.free(probe_path);
-            kind = if (vfs.stat(io, probe_path, false)) |info| info.kind else .other;
-        }
-        if (kind != .file) continue;
+        const metadata = stream.statEntry(entry.name, false) orelse continue;
+        if (metadata.kind != .file) continue;
         if (filter_engine.isFileExcludedAt(filter_engine.rootNode(root), root, entry.name)) continue;
 
         const stack_path = formatPathBuf(&path_buf, root, entry.name);
@@ -847,11 +850,15 @@ fn tryQuickQuietProbe(
         };
         defer if (heap_path) |hp| gpa.free(hp);
 
-        const res = scan.scanFile(
+        const res = scan.scanFileVerified(
             io,
             gpa,
             searcher,
             full_path,
+            .{
+                .expected_identity = metadata.identity,
+                .follow_final_symlink = false,
+            },
             false,
             .quiet,
             binary,
@@ -933,7 +940,11 @@ pub fn runKamikazePipeline(
             filter_engine.loadIgnoreFiles(io, roots);
             if (vfs.stat(io, root, true)) |info| {
                 if (info.kind == .directory) {
-                    if (tryQuickTreeScan(io, gpa, searcher, root, filter_engine, mode, binary, show_path, scan_config, micro_max_bytes, stats, max_depth, max_filesize)) |matched| {
+                    const root_policy: vfs.OpenPolicy = .{
+                        .expected_identity = info.identity,
+                        .follow_final_symlink = true,
+                    };
+                    if (tryQuickTreeScan(io, gpa, searcher, root, root_policy, filter_engine, mode, binary, show_path, scan_config, micro_max_bytes, stats, max_depth, max_filesize)) |matched| {
                         stats.micro_path = true;
                         return matched;
                     }
@@ -982,11 +993,15 @@ pub fn runKamikazePipeline(
     var seeded_files: usize = 0;
     for (roots) |root| {
         if (vfs.stat(io, root, true)) |info| {
+            const root_policy: vfs.OpenPolicy = .{
+                .expected_identity = info.identity,
+                .follow_final_symlink = true,
+            };
             if (info.kind == .directory) {
-                try pool.pushRoot(root, filter_engine.rootNode(root));
+                try pool.pushRoot(root, root_policy, filter_engine.rootNode(root));
                 seeded_dirs += 1;
             } else if (info.kind == .file) {
-                try pool.pushSingleFile(root);
+                try pool.pushSingleFile(root, root_policy);
                 seeded_files += 1;
             }
         }
@@ -1053,7 +1068,7 @@ test "WorkPool lifecycle and termination" {
     var pool = WorkPool.init(gpa);
     defer pool.deinit();
 
-    try pool.pushRoot("root_dir", null);
+    try pool.pushRoot("root_dir", .{}, null);
     try std.testing.expect(!pool.isDone());
 
     const r = pool.popDir();
@@ -1062,17 +1077,20 @@ test "WorkPool lifecycle and termination" {
 
     const sub1 = try gpa.dupeZ(u8, "root_dir/sub1");
     const sub2 = try gpa.dupeZ(u8, "root_dir/sub2");
-    const subdirs = [_][:0]const u8{ sub1, sub2 };
+    const subdirs = [_]DirTask{
+        .{ .path = sub1 },
+        .{ .path = sub2 },
+    };
 
-    const batch_files = try gpa.alloc([:0]const u8, 1);
-    batch_files[0] = try gpa.dupeZ(u8, "file1.txt");
+    const batch_files = try gpa.alloc(vfs.QueuedFile, 1);
+    batch_files[0] = .{ .name = try gpa.dupeZ(u8, "file1.txt"), .policy = .{} };
     const batch = DirectoryBatch{
         .dir_path = try gpa.dupeZ(u8, r.?.path),
-        .file_names = batch_files,
+        .files = batch_files,
         .batch_idx = 0,
     };
 
-    try pool.pushScoutResults(batch, &subdirs, 0, null);
+    try pool.pushScoutResults(batch, &subdirs);
     pool.finishDir();
     gpa.free(r.?.path);
 
@@ -1082,8 +1100,8 @@ test "WorkPool lifecycle and termination" {
     const b = pool.popBatch();
     try std.testing.expect(b != null);
     gpa.free(b.?.dir_path);
-    for (b.?.file_names) |f| gpa.free(f);
-    gpa.free(b.?.file_names);
+    for (b.?.files) |f| gpa.free(f.name);
+    gpa.free(b.?.files);
     pool.finishBatch();
 
     try std.testing.expect(!pool.isDone());

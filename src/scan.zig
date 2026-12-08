@@ -1,4 +1,4 @@
-//! File scanning: open → size → mmap (read fallback) → binary probe →
+//! File scanning: open → size → bounded read → binary probe →
 //! match → `path:line:text` emission.
 //!
 //! Line tracking is incremental and never rescans the buffer: `line_start` and
@@ -19,6 +19,7 @@ const out_json = @import("out_json.zig");
 const platform = @import("platform.zig");
 const search = @import("search.zig");
 const io_engine = @import("io_engine.zig");
+const vfs = @import("vfs.zig");
 
 pub const Mode = enum {
     /// `path:line:text`
@@ -99,6 +100,9 @@ pub const ScanConfig = struct {
     multiline: bool = false,
     /// `--json`: structured output (JSONL, schema zgrep/1) instead of text.
     json: bool = false,
+    /// `--raw-output` or non-TTY stdout: preserve path and match bytes verbatim.
+    /// Set to `false` by the CLI when writing text directly to an interactive TTY.
+    raw_output: bool = true,
     /// `--stop-on-nonmatch`: stop once a non-matching line follows a match.
     stop_on_nonmatch: bool = false,
     /// `--encoding`: how bytes become the haystack.
@@ -177,10 +181,6 @@ pub fn decodeUtf16ToUtf8(gpa: Allocator, raw: []const u8, is_le: bool) Allocator
     return out.toOwnedSlice(gpa);
 }
 
-/// mmap below this size is rarely a win over a plain read; the read path
-/// exists mainly as a fallback for mappings the kernel refuses.
-pub const mmap_threshold = 256 * 1024;
-
 pub const FileScan = struct {
     matched: bool = false,
     lines: usize = 0,
@@ -243,32 +243,26 @@ fn emitLine(
     // With `--heading` the path went on its own header line, so the per-line
     // prefix is off.
     const with_path = show_path and !heading_mode;
-    const path_extra: usize = if (with_path) path.len + 1 else 0;
-    const line_extra: usize = if (show_line_no) 24 else 0;
-    const off_extra: usize = if (byte_offset) |_| 24 else 0;
-    const needed = path_extra + line_extra + off_extra + 1 + text.len + 1;
-    try out.ensureUnusedCapacity(gpa, needed);
-
     if (with_path) {
-        out.appendSliceAssumeCapacity(path);
+        try platform.appendTerminalText(out, gpa, path, config.raw_output);
         // The NUL after the path belongs to `-Z` (--null). `--null-data` (-z)
         // only changes the RECORD separator: the field separators stay ':'.
-        out.appendAssumeCapacity(if (null_filename) 0 else sep);
+        try out.append(gpa, if (null_filename) 0 else sep);
     }
     if (show_line_no) {
         var buf: [24]u8 = undefined;
         const s = std.fmt.bufPrint(&buf, "{d}", .{line_no}) catch unreachable;
-        out.appendSliceAssumeCapacity(s);
-        out.appendAssumeCapacity(sep);
+        try out.appendSlice(gpa, s);
+        try out.append(gpa, sep);
     }
     if (byte_offset) |bo| {
         var buf: [24]u8 = undefined;
         const s = std.fmt.bufPrint(&buf, "{d}", .{bo}) catch unreachable;
-        out.appendSliceAssumeCapacity(s);
-        out.appendAssumeCapacity(sep);
+        try out.appendSlice(gpa, s);
+        try out.append(gpa, sep);
     }
-    out.appendSliceAssumeCapacity(text);
-    out.appendAssumeCapacity(out_sep);
+    try platform.appendTerminalText(out, gpa, text, config.raw_output);
+    try out.append(gpa, out_sep);
 }
 
 /// The visible end of the line that starts at `from`: the position of the
@@ -281,8 +275,8 @@ fn visibleLineEnd(data: []const u8, from: usize, crlf: bool) usize {
 }
 
 /// `--heading`: the header line that replaces the per-line path prefix.
-fn emitHeading(out: *std.ArrayList(u8), gpa: Allocator, path: []const u8) Allocator.Error!void {
-    try out.appendSlice(gpa, path);
+fn emitHeading(out: *std.ArrayList(u8), gpa: Allocator, path: []const u8, raw_output: bool) Allocator.Error!void {
+    try platform.appendTerminalText(out, gpa, path, raw_output);
     try out.append(gpa, '\n');
 }
 
@@ -303,9 +297,10 @@ fn emitPrefix(
     null_filename: bool,
     colored: bool,
     byte_offset: ?usize,
+    raw_output: bool,
 ) Allocator.Error!void {
     if (show_path and !heading_mode) {
-        try out.appendSlice(gpa, path);
+        try platform.appendTerminalText(out, gpa, path, raw_output);
         try out.append(gpa, if (null_filename) 0 else sep);
     }
     if (show_line_no) {
@@ -339,9 +334,9 @@ fn emitMatches(
     line_start: usize,
     line: []const u8,
 ) Allocator.Error!void {
-    var from: usize = 0;
-    while (from <= line.len) {
-        const m = searcher.matchSpan(line, from) orelse break;
+    var matches = try searcher.spanIterator(gpa, line, 0);
+    defer matches.deinit();
+    while (matches.next()) |m| {
         if (m.end > m.start) {
             if (cfg.json) {
                 try out_json.emitLineEvent(out, gpa, .{
@@ -353,17 +348,15 @@ fn emitMatches(
                     .kind = .occurrence,
                     .text = if (cfg.replace) |rep| rep else line[m.start..m.end],
                 });
-                from = m.end;
                 continue;
             }
             // `-b -o`: grep prints the offset of the MATCH, absolute in the
             // file, so it is line_start + m.start.
             const off: ?usize = if (cfg.byte_offset) line_start + m.start else null;
-            try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', line_no, cfg.null_filename, cfg.color, off);
-            try out.appendSlice(gpa, if (cfg.replace) |rep| rep else line[m.start..m.end]);
+            try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', line_no, cfg.null_filename, cfg.color, off, cfg.raw_output);
+            try platform.appendTerminalText(out, gpa, if (cfg.replace) |rep| rep else line[m.start..m.end], cfg.raw_output);
             try out.append(gpa, out_sep);
         }
-        from = if (m.end == m.start) m.start + 1 else m.end;
     }
 }
 
@@ -389,11 +382,13 @@ fn emitReplacedLine(
     if (cfg.json) {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(gpa);
+        var matches = try searcher.spanIterator(gpa, line, 0);
+        defer matches.deinit();
         var from: usize = 0;
-        while (from <= line.len) {
-            const m = searcher.matchSpan(line, from) orelse break;
+        var first: ?Match = null;
+        while (matches.next()) |m| {
+            if (first == null) first = m;
             if (m.end == m.start) {
-                from = m.start + 1;
                 continue;
             }
             try buf.appendSlice(gpa, line[from..m.start]);
@@ -406,26 +401,26 @@ fn emitReplacedLine(
             .line_no = line_no,
             .line_start = line_start,
             .line_bytes = line,
-            .span = searcher.matchSpan(line, 0),
+            .span = first,
             .kind = .match,
             .text = buf.items,
         });
         return;
     }
     const off: ?usize = if (cfg.byte_offset) line_start else null;
-    try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', line_no, cfg.null_filename, cfg.color, off);
+    try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', line_no, cfg.null_filename, cfg.color, off, cfg.raw_output);
+    var matches = try searcher.spanIterator(gpa, line, 0);
+    defer matches.deinit();
     var from: usize = 0;
-    while (from <= line.len) {
-        const m = searcher.matchSpan(line, from) orelse break;
+    while (matches.next()) |m| {
         if (m.end == m.start) {
-            from = m.start + 1;
             continue;
         }
-        try out.appendSlice(gpa, line[from..m.start]);
-        try out.appendSlice(gpa, rep);
+        try platform.appendTerminalText(out, gpa, line[from..m.start], cfg.raw_output);
+        try platform.appendTerminalText(out, gpa, rep, cfg.raw_output);
         from = m.end;
     }
-    if (from <= line.len) try out.appendSlice(gpa, line[from..]);
+    if (from <= line.len) try platform.appendTerminalText(out, gpa, line[from..], cfg.raw_output);
     try out.append(gpa, out_sep);
 }
 
@@ -481,8 +476,8 @@ fn emitSpanOnce(
         return;
     }
     const off: ?usize = if (cfg.byte_offset) line_start else null;
-    try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', line_no, cfg.null_filename, cfg.color, off);
-    try out.appendSlice(gpa, text);
+    try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', line_no, cfg.null_filename, cfg.color, off, cfg.raw_output);
+    try platform.appendTerminalText(out, gpa, text, cfg.raw_output);
     try out.append(gpa, out_sep);
 }
 
@@ -497,18 +492,25 @@ fn emitLineSpanned(
     show_path: bool,
     line_no: usize,
     line: []const u8,
-    column_override: ?usize,
+    span_override: ?Match,
     line_start: usize,
 ) Allocator.Error!void {
-    var first: ?Match = null;
-    if (cfg.column) first = searcher.matchSpan(line, 0);
+    var span_iter: ?search.SpanIterator = null;
+    defer if (span_iter) |*it| it.deinit();
+    var first = span_override;
+    var first_from_iter = false;
+    if (first == null and (cfg.column or cfg.json)) {
+        span_iter = try searcher.spanIterator(gpa, line, 0);
+        first = span_iter.?.next();
+        first_from_iter = true;
+    }
     if (cfg.json) {
         try out_json.emitLineEvent(out, gpa, .{
             .path = path,
             .line_no = line_no,
             .line_bytes = line,
             .line_start = line_start,
-            .span = first orelse searcher.matchSpan(line, 0),
+            .span = first,
             .kind = .match,
             .text = line,
             .inverted = cfg.invert,
@@ -517,7 +519,7 @@ fn emitLineSpanned(
     }
     // With `--heading` the path is on its own line, so no per-line prefix.
     if (show_path and !heading_mode) {
-        try out.appendSlice(gpa, path);
+        try platform.appendTerminalText(out, gpa, path, cfg.raw_output);
         try out.append(gpa, if (cfg.null_filename) 0 else ':');
     }
     if (cfg.show_line_no) {
@@ -528,9 +530,9 @@ fn emitLineSpanned(
         if (cfg.color) try out.appendSlice(gpa, color_off);
         try out.append(gpa, ':');
     }
-    if (column_override) |col| {
+    if (span_override) |m| {
         var cbuf: [24]u8 = undefined;
-        const c = std.fmt.bufPrint(&cbuf, "{d}:", .{col + 1}) catch unreachable;
+        const c = std.fmt.bufPrint(&cbuf, "{d}:", .{m.start + 1}) catch unreachable;
         try out.appendSlice(gpa, c);
     } else if (first) |m| {
         var cbuf: [24]u8 = undefined;
@@ -538,24 +540,25 @@ fn emitLineSpanned(
         try out.appendSlice(gpa, c);
     }
     if (!cfg.color) {
-        try out.appendSlice(gpa, line);
+        try platform.appendTerminalText(out, gpa, line, cfg.raw_output);
         try out.append(gpa, out_sep);
         return;
     }
+    if (span_iter == null) span_iter = try searcher.spanIterator(gpa, line, 0);
     var from: usize = 0;
-    while (from < line.len) {
-        const m = searcher.matchSpan(line, from) orelse break;
+    var current = if (first_from_iter) first else span_iter.?.next();
+    while (current) |m| {
+        current = span_iter.?.next();
         if (m.end == m.start) {
-            from = m.start + 1;
             continue;
         }
-        try out.appendSlice(gpa, line[from..m.start]);
+        try platform.appendTerminalText(out, gpa, line[from..m.start], cfg.raw_output);
         try out.appendSlice(gpa, color_match);
-        try out.appendSlice(gpa, line[m.start..m.end]);
+        try platform.appendTerminalText(out, gpa, line[m.start..m.end], cfg.raw_output);
         try out.appendSlice(gpa, color_off);
         from = m.end;
     }
-    try out.appendSlice(gpa, line[from..]);
+    try platform.appendTerminalText(out, gpa, line[from..], cfg.raw_output);
     try out.append(gpa, out_sep);
 }
 
@@ -646,17 +649,16 @@ fn scanBufferLines(
             if (mode == .quiet or mode == .files or mode == .files_without_match) return res;
 
             if (mode == .count_matches) {
-                var from: usize = 0;
-                while (from <= line_slice.len) {
-                    const m = searcher.matchSpan(line_slice, from) orelse break;
+                var matches = try searcher.spanIterator(gpa, line_slice, 0);
+                defer matches.deinit();
+                while (matches.next()) |m| {
                     if (m.end > m.start) res.matches += 1;
-                    from = if (m.end == m.start) m.start + 1 else m.end;
                 }
             }
 
             if (mode == .lines) {
                 if (heading_mode and !config.json and !printed_any) {
-                    try emitHeading(out, gpa, path);
+                    try emitHeading(out, gpa, path, config.raw_output);
                     printed_any = true;
                 }
                 if (config.multiline) {
@@ -671,15 +673,10 @@ fn scanBufferLines(
                     // rg: every match on its own line, each one printing the
                     // WHOLE line with its column. That can repeat a line once
                     // per match; rg warns about exactly that.
-                    var vfrom: usize = 0;
-                    while (vfrom <= line_slice.len) {
-                        const m = searcher.matchSpan(line_slice, vfrom) orelse break;
-                        try emitLineSpanned(out, gpa, searcher, config, path, show_path, line_no, print_slice, m.start, line_start);
-                        if (m.end == m.start) {
-                            vfrom = m.start + 1;
-                        } else {
-                            vfrom = m.end;
-                        }
+                    var matches = try searcher.spanIterator(gpa, line_slice, 0);
+                    defer matches.deinit();
+                    while (matches.next()) |m| {
+                        try emitLineSpanned(out, gpa, searcher, config, path, show_path, line_no, print_slice, m, line_start);
                         if (m.end <= m.start) break;
                     }
                 } else if (spans and (config.only_matching or config.replace != null)) {
@@ -906,14 +903,39 @@ pub fn searchBytes(
     return .{ .br = try scanBuffer(gpa, data[0..cut], searcher, path, show_path, mode, config, out), .searched = cut };
 }
 
-/// `zgrep: P: binary file VERB (FORMAT)` on stderr, as one write.
-fn binaryNotice(path: []const u8, verb: []const u8, kind: usize) void {
-    var buf: [4096]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "zgrep: {s}: binary file {s} ({s})\n", .{ path, verb, binaryKindName(kind) }) catch {
-        std.debug.print("zgrep: {s}: binary file {s} ({s})\n", .{ path, verb, binaryKindName(kind) });
+/// `zgrep: P: binary file VERB (FORMAT)` on stderr, as one safe write.
+fn binaryNotice(gpa: Allocator, path: []const u8, verb: []const u8, kind: usize, raw_output: bool) void {
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(gpa);
+    line.appendSlice(gpa, "zgrep: ") catch {
+        platform.writeStderrLine("zgrep: binary-file diagnostic omitted (out of memory)\n");
         return;
     };
-    platform.writeStderrLine(line);
+    platform.appendTerminalText(&line, gpa, path, raw_output) catch {
+        platform.writeStderrLine("zgrep: binary-file diagnostic omitted (out of memory)\n");
+        return;
+    };
+    line.appendSlice(gpa, ": binary file ") catch {
+        platform.writeStderrLine("zgrep: binary-file diagnostic omitted (out of memory)\n");
+        return;
+    };
+    line.appendSlice(gpa, verb) catch {
+        platform.writeStderrLine("zgrep: binary-file diagnostic omitted (out of memory)\n");
+        return;
+    };
+    line.appendSlice(gpa, " (") catch {
+        platform.writeStderrLine("zgrep: binary-file diagnostic omitted (out of memory)\n");
+        return;
+    };
+    line.appendSlice(gpa, binaryKindName(kind)) catch {
+        platform.writeStderrLine("zgrep: binary-file diagnostic omitted (out of memory)\n");
+        return;
+    };
+    line.appendSlice(gpa, ")\n") catch {
+        platform.writeStderrLine("zgrep: binary-file diagnostic omitted (out of memory)\n");
+        return;
+    };
+    platform.writeStderrLine(line.items);
 }
 
 /// A file the rule treats as binary: count it, and report it as the
@@ -937,7 +959,7 @@ fn binaryFile(
             if (config.json) {
                 try out_json.emitBinaryEvent(out, gpa, path, binaryKindName(kind), false, null);
             } else {
-                binaryNotice(path, "skipped", kind);
+                binaryNotice(gpa, path, "skipped", kind, config.raw_output);
             }
         },
         .matches => {
@@ -959,7 +981,7 @@ fn binaryFile(
                 if (config.json) {
                     try out_json.emitBinaryEvent(out, gpa, path, binaryKindName(kind), true, true);
                 } else {
-                    binaryNotice(path, "matches", kind);
+                    binaryNotice(gpa, path, "matches", kind, config.raw_output);
                 }
             }
         },
@@ -1076,16 +1098,15 @@ pub fn scanBuffer(
             // The fast path reports one line per match, but `--count-matches`
             // counts MATCHES: every match of the line has to be counted.
             const line_slice = data[line_start..line_end];
-            var from: usize = 0;
-            while (from <= line_slice.len) {
-                const mm = searcher.matchSpan(line_slice, from) orelse break;
+            var matches = try searcher.spanIterator(gpa, line_slice, 0);
+            defer matches.deinit();
+            while (matches.next()) |mm| {
                 if (mm.end > mm.start) res.matches += 1;
-                from = if (mm.end == mm.start) mm.start + 1 else mm.end;
             }
         }
         if (mode == .lines) {
             if (heading_mode and !config.json and !config.null_filename and !heading_out) {
-                try emitHeading(out, gpa, path);
+                try emitHeading(out, gpa, path, config.raw_output);
                 heading_out = true;
             }
             // The printed text keeps the CR: `--crlf` changes how a line is
@@ -1104,8 +1125,6 @@ pub fn scanBuffer(
     }
     return res;
 }
-
-const map_failed: usize = @bitCast(@as(isize, -1));
 
 /// Scans a single file. Never returns `error`; failures are reported through
 /// `FileScan.err` so one unreadable file cannot abort a whole run.
@@ -1131,10 +1150,30 @@ pub fn scanFile(
     scratch: ?[]u8,
     probe_state: ?*io_engine.State,
 ) FileScan {
+    return scanFileVerified(io, gpa, searcher, path, .{}, show_path, mode, binary, config, out, scratch, probe_state);
+}
+
+/// Scans a queued file only if its eventual open resolves to the object that
+/// traversal observed. Explicit operands use the default policy above;
+/// traversed descendants supply a descriptor-relative identity.
+pub fn scanFileVerified(
+    io: std.Io,
+    gpa: Allocator,
+    searcher: *const Searcher,
+    path: [:0]const u8,
+    open_policy: vfs.OpenPolicy,
+    show_path: bool,
+    mode: Mode,
+    binary: bool,
+    config: ScanConfig,
+    out: *std.ArrayList(u8),
+    scratch: ?[]u8,
+    probe_state: ?*io_engine.State,
+) FileScan {
     if (builtin.os.tag == .linux) {
-        return scanFileLinux(gpa, searcher, path, show_path, mode, binary, config, out, scratch, probe_state);
+        return scanFileLinux(gpa, searcher, path, open_policy, show_path, mode, binary, config, out, scratch, probe_state);
     }
-    return scanFilePortable(io, gpa, searcher, path, show_path, mode, binary, config, out, scratch, probe_state);
+    return scanFilePortable(io, gpa, searcher, path, open_policy, show_path, mode, binary, config, out, scratch, probe_state);
 }
 
 fn scanFilePortable(
@@ -1142,6 +1181,7 @@ fn scanFilePortable(
     gpa: Allocator,
     searcher: *const Searcher,
     path: [:0]const u8,
+    open_policy: vfs.OpenPolicy,
     show_path: bool,
     mode: Mode,
     binary: bool,
@@ -1155,6 +1195,13 @@ fn scanFilePortable(
     _ = probe_state;
     var res: FileScan = .{};
     const prov_start = out.items.len;
+    // A non-Linux host never produces FileIdentity values. Refuse an
+    // unexpected policy instead of silently reopening an object we cannot
+    // prove is the queued one.
+    if (open_policy.expected_identity != null) {
+        res.err = .ACCES;
+        return res;
+    }
     const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
         res.err = mapIoError(err);
         return res;
@@ -1191,19 +1238,9 @@ fn scanFilePortable(
         }
     }
 
-    if (size >= mmap_threshold) {
-        if (std.Io.File.MemoryMap.create(io, file, .{
-            .len = size,
-            .protection = .{ .read = true, .write = false },
-        })) |map_value| {
-            var map = map_value;
-            defer map.destroy(io);
-            processBuffer(gpa, searcher, map.memory, path, show_path, mode, binary, config, out, &res);
-            if (finishFile(out, gpa, path, show_path, mode, res, config, prov_start, map.memory, provSourceOf(map.memory, config), mtime_from)) |err| res.err = err;
-            return res;
-        } else |_| {}
-    }
-
+    // Keep the searched bytes in owned storage. A concurrent truncation can
+    // make this positional read short, but cannot invalidate bytes after the
+    // read and raise a process-wide mapping fault while they are searched.
     const data = gpa.alloc(u8, size) catch {
         res.err = .NOMEM;
         return res;
@@ -1259,6 +1296,7 @@ fn scanFileLinux(
     gpa: Allocator,
     searcher: *const Searcher,
     path: [:0]const u8,
+    open_policy: vfs.OpenPolicy,
     show_path: bool,
     mode: Mode,
     binary: bool,
@@ -1270,13 +1308,21 @@ fn scanFileLinux(
     var res: FileScan = .{};
     const prov_start = out.items.len;
 
-    const rc = linux.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true }, 0);
+    const rc = linux.openat(linux.AT.FDCWD, path, .{
+        .CLOEXEC = true,
+        .NOFOLLOW = open_policy.expected_identity != null and !open_policy.follow_final_symlink,
+    }, 0);
     const open_err = linux.errno(rc);
     if (open_err != .SUCCESS) {
         res.err = open_err;
         return res;
     }
     const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
+    if (!vfs.openedIdentityMatches(fd, open_policy)) {
+        _ = linux.close(fd);
+        res.err = .ACCES;
+        return res;
+    }
     defer _ = linux.close(fd);
 
     // Fast-path: read directly into scratch buffer if provided (no lseek, no heap alloc, no mutex).
@@ -1343,7 +1389,7 @@ fn scanFileLinux(
             if (finishFile(out, gpa, path, show_path, mode, res, config, prov_start, data, if (utf16_bom != null) .file_utf16 else .file, .{ .fd = fd })) |e| res.err = e;
             return res;
         }
-        // File >= sbuf.len: rewind to 0 for mmap/read fallback.
+        // File >= sbuf.len: rewind to 0 for the owned-read fallback.
         _ = linux.lseek(fd, 0, linux.SEEK.SET);
     }
 
@@ -1360,49 +1406,17 @@ fn scanFileLinux(
         return res;
     }
 
-    // --- obtain a readable view of the whole file -------------------------
-    var data: []const u8 = &.{};
-    var mapped = false;
-    var owned: ?[]u8 = null;
-
-    if (size < mmap_threshold) {
-        // Small file: one bounded read beats mmap's page-fault setup.
-        const buf = gpa.alloc(u8, size) catch {
-            res.err = .NOMEM;
-            return res;
-        };
-        owned = buf;
-        if (readFully(fd, buf)) |e| {
-            gpa.free(buf);
-            res.err = e;
-            return res;
-        }
-        data = buf;
-    } else {
-        const mrc = linux.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
-        if (mrc != map_failed) {
-            data = @as([*]align(1) const u8, @ptrFromInt(mrc))[0..size];
-            mapped = true;
-        } else {
-            const buf = gpa.alloc(u8, size) catch {
-                res.err = .NOMEM;
-                return res;
-            };
-            owned = buf;
-            if (readFully(fd, buf)) |e| {
-                gpa.free(buf);
-                res.err = e;
-                return res;
-            }
-            data = buf;
-        }
-    }
-    defer {
-        if (mapped) {
-            _ = linux.munmap(@ptrCast(data.ptr), data.len);
-        } else if (owned) |b| {
-            gpa.free(b);
-        }
+    // Copy the size snapshot into owned storage before searching it. If a
+    // writer truncates the file, readFully reports the short read as .IO;
+    // once complete, later file changes cannot invalidate this slice.
+    const data = gpa.alloc(u8, size) catch {
+        res.err = .NOMEM;
+        return res;
+    };
+    defer gpa.free(data);
+    if (readFully(fd, data)) |e| {
+        res.err = e;
+        return res;
     }
 
     // --- search (binary rule in searchBytes) ------------------------------
@@ -1496,7 +1510,7 @@ pub fn finishFile(
     mtime_from: MtimeFrom,
 ) ?linux.E {
     const rows_end = out.items.len;
-    if (emitOncePerFile(out, gpa, path, show_path, mode, res, config.null_filename, config.json)) |e| return e;
+    if (emitOncePerFile(out, gpa, path, show_path, mode, res, config.null_filename, config.json, config.raw_output)) |e| return e;
     if (!config.json) return null;
     // compact: line rows carry no path, so they need the file header; the
     // -l/-c rows and the `binary` row carry their own path and only get one
@@ -1573,6 +1587,7 @@ pub fn emitOncePerFile(
     res: FileScan,
     null_filename: bool,
     json: bool,
+    raw_output: bool,
 ) ?linux.E {
     if (json) {
         if (mode == .count or mode == .count_matches) {
@@ -1586,16 +1601,16 @@ pub fn emitOncePerFile(
     }
     if (mode == .count or mode == .count_matches) {
         if (show_path) {
-            out.appendSlice(gpa, path) catch return .NOMEM;
+            platform.appendTerminalText(out, gpa, path, raw_output) catch return .NOMEM;
             out.append(gpa, if (null_filename) 0 else ':') catch return .NOMEM;
         }
         appendDecimal(out, gpa, if (mode == .count_matches) res.matches else res.lines) catch return .NOMEM;
         out.append(gpa, '\n') catch return .NOMEM;
     } else if (mode == .files and res.matched) {
-        out.appendSlice(gpa, path) catch return .NOMEM;
+        platform.appendTerminalText(out, gpa, path, raw_output) catch return .NOMEM;
         out.append(gpa, if (null_filename) 0 else '\n') catch return .NOMEM;
     } else if (mode == .files_without_match and !res.matched) {
-        out.appendSlice(gpa, path) catch return .NOMEM;
+        platform.appendTerminalText(out, gpa, path, raw_output) catch return .NOMEM;
         out.append(gpa, if (null_filename) 0 else '\n') catch return .NOMEM;
     }
     return null;
@@ -1627,6 +1642,23 @@ fn readFully(fd: i32, buf: []u8) ?linux.E {
 // ---------------------------------------------------------------------------
 // Tests: known ground truth for line tracking and emission format.
 // ---------------------------------------------------------------------------
+
+test "readFully: EOF before the snapshot length is an IO error" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "short.txt", .data = "abc" });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, ".zig-cache/tmp/{s}/short.txt", .{tmp.sub_path[0..]});
+    const rc = linux.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true }, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
+    defer _ = linux.close(fd);
+
+    var buf: [4]u8 = undefined;
+    try std.testing.expectEqual(@as(?linux.E, .IO), readFully(fd, &buf));
+}
 
 fn runWithConfig(
     data: []const u8,
@@ -1726,6 +1758,69 @@ test "scanBuffer --json: sin --json la salida de texto no cambia" {
     try std.testing.expectEqualStrings(a.items, b.items);
     // y ninguno de los dos es JSON
     try std.testing.expect(std.mem.indexOf(u8, a.items, "\"schema\"") == null);
+}
+
+test "text output escapes path and content controls when TTY escaping is active" {
+    heading_mode = false;
+    out_sep = '\n';
+    const got = try runWithConfig(
+        "HIT\x1b]52;payload\x07\r\x08 ñ€\xc2\x85\n",
+        "HIT",
+        .lines,
+        .{ .raw_output = false },
+        "bad\x1b[2J\r.txt",
+        true,
+    );
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings(
+        "bad\\x1b[2J\\x0d.txt:HIT\\x1b]52;payload\\x07\\x0d\\x08 ñ€\\u0085\n",
+        got,
+    );
+}
+
+test "color output escapes data on TTY but preserves trusted ANSI" {
+    heading_mode = false;
+    out_sep = '\n';
+    const got = try runWithConfig(
+        "HIT\x1b[2J\n",
+        "HIT",
+        .lines,
+        .{ .color = true, .raw_output = false },
+        "f.txt",
+        false,
+    );
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("\x1b[01;31mHIT\x1b[0m\\x1b[2J\n", got);
+}
+
+test "raw output preserves path and content bytes verbatim (default for pipes)" {
+    heading_mode = false;
+    out_sep = '\n';
+    const got = try runWithConfig(
+        "HIT\x1b[2J\r\n",
+        "HIT",
+        .lines,
+        .{},
+        "bad\x1b]0;title\x07.txt",
+        true,
+    );
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("bad\x1b]0;title\x07.txt:HIT\x1b[2J\r\n", got);
+}
+
+test "heading and file-list paths use terminal escaping on TTY" {
+    out_sep = '\n';
+    heading_mode = true;
+    defer heading_mode = false;
+
+    const got = try runWithConfig("HIT\n", "HIT", .lines, .{ .heading = true, .raw_output = false }, "bad\x1b[2J.txt", true);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("bad\\x1b[2J.txt\nHIT\n", got);
+
+    var files: std.ArrayList(u8) = .empty;
+    defer files.deinit(std.testing.allocator);
+    _ = emitOncePerFile(&files, std.testing.allocator, "bad\x1b]0;x\x07.txt", true, .files, .{ .matched = true }, false, false, false);
+    try std.testing.expectEqualStrings("bad\\x1b]0;x\\x07.txt\n", files.items);
 }
 
 test "scanBufferLines --json: contexto con span null y tipo context" {
@@ -1860,6 +1955,61 @@ test "scanFile: files-without-match (-L)" {
     const res = scanFile(std.testing.io, gpa, &searcher, "src/root.zig", false, .files_without_match, false, .{ .show_line_no = true,}, &out, null, null);
     try std.testing.expect(!res.matched);
     try std.testing.expectEqualStrings("src/root.zig\n", out.items);
+}
+
+test "scanFile: queued file identity gates reads" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const gpa = std.testing.allocator;
+    const metadata = vfs.stat(std.testing.io, "src/root.zig", false) orelse return error.SkipZigTest;
+    const identity = metadata.identity orelse return error.SkipZigTest;
+    const searcher = Searcher.init("Module root", .auto);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    const accepted = scanFileVerified(std.testing.io, gpa, &searcher, "src/root.zig", .{
+        .expected_identity = identity,
+        .follow_final_symlink = false,
+    }, false, .quiet, false, .{}, &out, null, null);
+    try std.testing.expect(accepted.err == null);
+    try std.testing.expect(accepted.matched);
+
+    var wrong_identity = identity;
+    wrong_identity.inode +%= 1;
+    const rejected = scanFileVerified(std.testing.io, gpa, &searcher, "src/root.zig", .{
+        .expected_identity = wrong_identity,
+        .follow_final_symlink = false,
+    }, false, .quiet, false, .{}, &out, null, null);
+    try std.testing.expectEqual(linux.E.ACCES, rejected.err.?);
+    try std.testing.expectEqual(@as(usize, 0), rejected.bytes);
+}
+
+test "scanFile: large files remain searchable through owned reads" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const body = try gpa.alloc(u8, 256 * 1024 + 32);
+    defer gpa.free(body);
+    @memset(body, 'a');
+    const marker = "needle";
+    @memcpy(body[body.len - marker.len - 1 .. body.len - 1], marker);
+    body[body.len - 1] = '\n';
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "large.txt", .data = body });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, ".zig-cache/tmp/{s}/large.txt", .{tmp.sub_path[0..]});
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const searcher = Searcher.init(marker, .auto);
+    const res = scanFile(std.testing.io, gpa, &searcher, path, false, .count, false, .{}, &out, null, null);
+
+    try std.testing.expect(res.err == null);
+    try std.testing.expect(res.matched);
+    try std.testing.expectEqual(@as(usize, 1), res.lines);
+    try std.testing.expectEqual(body.len, res.bytes);
+    try std.testing.expectEqualStrings("1\n", out.items);
 }
 
 test "scanFile: en auto la sonda es la primera lectura y sus bytes se escanean" {
@@ -2124,7 +2274,7 @@ test "scanBuffer: -Z prints a NUL after the file name" {
         defer out.deinit(std.testing.allocator);
         const searcher = Searcher.init("HIT", .auto);
         const br = try scanBuffer(std.testing.allocator, ctx_data, &searcher, "a.txt", true, .count, .{ .null_filename = true }, &out);
-        _ = emitOncePerFile(&out, std.testing.allocator, "a.txt", true, .count, .{ .matched = br.matched, .lines = br.lines }, true, false);
+        _ = emitOncePerFile(&out, std.testing.allocator, "a.txt", true, .count, .{ .matched = br.matched, .lines = br.lines }, true, false, false);
         try std.testing.expectEqualStrings("a.txt\x003\n", out.items);
     }
     {
@@ -2135,7 +2285,7 @@ test "scanBuffer: -Z prints a NUL after the file name" {
         defer out.deinit(std.testing.allocator);
         const searcher = Searcher.init("HIT", .auto);
         const br = try scanBuffer(std.testing.allocator, ctx_data, &searcher, "a.txt", true, .files, .{ .null_filename = true }, &out);
-        _ = emitOncePerFile(&out, std.testing.allocator, "a.txt", true, .files, .{ .matched = br.matched, .lines = br.lines }, true, false);
+        _ = emitOncePerFile(&out, std.testing.allocator, "a.txt", true, .files, .{ .matched = br.matched, .lines = br.lines }, true, false, false);
         try std.testing.expectEqualStrings("a.txt\x00", out.items);
     }
 }
@@ -2152,7 +2302,7 @@ test "scanBuffer: --count-matches counts MATCHES, not lines" {
         const br = try scanBuffer(std.testing.allocator, data, &searcher, "f.txt", true, .count_matches, .{}, &out);
         try std.testing.expectEqual(@as(usize, 3), br.matches);
         try std.testing.expectEqual(@as(usize, 2), br.lines);
-        _ = emitOncePerFile(&out, std.testing.allocator, "f.txt", true, .count_matches, .{ .matched = br.matched, .lines = br.lines, .matches = br.matches }, false, false);
+        _ = emitOncePerFile(&out, std.testing.allocator, "f.txt", true, .count_matches, .{ .matched = br.matched, .lines = br.lines, .matches = br.matches }, false, false, false);
         try std.testing.expectEqualStrings("f.txt:3\n", out.items);
     }
     // With `-o` the path is the line-by-line one; the count must agree.
@@ -2163,6 +2313,26 @@ test "scanBuffer: --count-matches counts MATCHES, not lines" {
         const br = try scanBuffer(std.testing.allocator, data, &searcher, "f.txt", true, .count_matches, .{ .only_matching = true }, &out);
         try std.testing.expectEqual(@as(usize, 3), br.matches);
     }
+}
+
+test "scanBuffer: span modes reuse adversarial regex boundaries" {
+    // `a.*z` remains live through the whole record while `a` accepts at each
+    // byte. All span-producing modes must preserve those four matches without
+    // replaying the remaining suffix for every occurrence.
+    const searcher = try search.build(std.heap.page_allocator, &.{"a.*z|a"}, .{});
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+
+    _ = try scanBuffer(std.testing.allocator, "aaaa\n", &searcher, "f", false, .lines, .{ .only_matching = true }, &out);
+    try std.testing.expectEqualStrings("a\na\na\na\n", out.items);
+
+    out.clearRetainingCapacity();
+    const counted = try scanBuffer(std.testing.allocator, "aaaa\n", &searcher, "f", false, .count_matches, .{}, &out);
+    try std.testing.expectEqual(@as(usize, 4), counted.matches);
+
+    out.clearRetainingCapacity();
+    _ = try scanBuffer(std.testing.allocator, "aaaa\n", &searcher, "f", false, .lines, .{ .replace = "X" }, &out);
+    try std.testing.expectEqualStrings("XXXX\n", out.items);
 }
 
 test "scanBuffer: -z makes NUL the RECORD separator, not the field separator" {

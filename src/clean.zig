@@ -60,6 +60,13 @@ const Kind = enum {
 
 const Target = struct {
     path: []const u8,
+    /// Opened without following the final component and retained from
+    /// discovery through authorization so deletion cannot be redirected by a
+    /// pathname swap.
+    dir: vfs.AnchoredDir,
+    /// Retained with `dir` so the final, non-recursive unlink is also relative
+    /// to the parent that contained the reviewed target.
+    parent: vfs.AnchoredDir,
     kind: Kind,
     size: u64,
     /// Set when something in a well-known bin dir symlinks into this path.
@@ -85,22 +92,24 @@ fn globalCachePath(gpa: Allocator, home: []const u8) ?[]const u8 {
 }
 
 /// Recursive size in bytes, like `du -sb` but counting only regular files.
-/// Errors are swallowed: an unreadable subtree just contributes 0.
-fn dirSize(io: std.Io, path: []const u8) u64 {
-    var stream = vfs.DirStream.open(io, z(path)) catch return 0;
-    defer stream.close();
+/// Inspection remains descriptor-relative to the candidate being retained.
+fn dirSize(dir: *vfs.AnchoredDir) u64 {
     var total: u64 = 0;
+    var iterator = dir.iterator();
     while (true) {
-        const entry = stream.next() catch return total;
+        const entry = iterator.next(dir.io) catch return total;
         const e = entry orelse break;
         if (std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
-        const child = vfs.joinPathSentinel(std.heap.page_allocator, path, e.name) catch continue;
-        defer std.heap.page_allocator.free(child);
         switch (e.kind) {
             .file => {
-                if (vfs.stat(io, child, false)) |m| total += m.size;
+                const metadata = dir.statFile(e.name) catch continue;
+                total += metadata.size;
             },
-            .directory => total += dirSize(io, child),
+            .directory => {
+                var child = dir.openChild(e.name) catch continue;
+                total += dirSize(&child);
+                child.close();
+            },
             else => {},
         }
     }
@@ -109,21 +118,19 @@ fn dirSize(io: std.Io, path: []const u8) u64 {
 
 /// �Queda algún fichero de bloqueo dentro? Zig no crea locks (verificado),
 /// pero otros sistemas de build sí, así que se comprueba por si acaso.
-fn hasLockFile(io: std.Io, path: []const u8) bool {
-    var stream = vfs.DirStream.open(io, z(path)) catch return false;
-    defer stream.close();
+fn hasLockFile(dir: *vfs.AnchoredDir) bool {
+    var iterator = dir.iterator();
     while (true) {
-        const entry = stream.next() catch return false;
+        const entry = iterator.next(dir.io) catch return false;
         const e = entry orelse break;
         if (std.mem.indexOf(u8, e.name, "lock") != null) return true;
         if (e.kind == .directory and
             !std.mem.eql(u8, e.name, ".") and !std.mem.eql(u8, e.name, ".."))
         {
-            const joined = std.mem.join(std.heap.page_allocator, "/", &.{ path, e.name }) catch continue;
-            defer std.heap.page_allocator.free(joined);
-            const child = std.heap.page_allocator.dupeZ(u8, joined) catch continue;
-            defer std.heap.page_allocator.free(child);
-            if (hasLockFile(io, child)) return true;
+            var child = dir.openChild(e.name) catch continue;
+            const found = hasLockFile(&child);
+            child.close();
+            if (found) return true;
         }
     }
     return false;
@@ -229,37 +236,88 @@ fn hasInstallLink(io: std.Io, gpa: Allocator, home: []const u8, target: []const 
     return false;
 }
 
-/// Recursively collects cache directories under `root`, up to `depth`.
-fn collect(io: std.Io, gpa: Allocator, home: []const u8, root: [:0]const u8, depth: usize, opts: Options, list: *std.ArrayList(Target)) void {
+const PendingDir = struct {
+    path: [:0]const u8,
+    dir: vfs.AnchoredDir,
+};
+
+/// Recursively collects cache directories below an already-open root. Child
+/// handles are opened relative to their retained parent, never by rebuilding
+/// and resolving an absolute pathname.
+fn collectOpen(io: std.Io, gpa: Allocator, home: []const u8, root: []const u8, dir: *vfs.AnchoredDir, depth: usize, opts: Options, list: *std.ArrayList(Target)) void {
     if (depth == 0) return;
-    var stream = vfs.DirStream.open(io, root) catch return;
-    defer stream.close();
-    var subdirs: std.ArrayList([:0]const u8) = .empty;
-    defer subdirs.deinit(gpa);
+    var iterator = dir.iterator();
+    var subdirs: std.ArrayList(PendingDir) = .empty;
+    defer {
+        for (subdirs.items) |*subdir| {
+            subdir.dir.close();
+            gpa.free(subdir.path);
+        }
+        subdirs.deinit(gpa);
+    }
     while (true) {
-        const entry = stream.next() catch return;
+        const entry = iterator.next(io) catch return;
         const e = entry orelse break;
         if (std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
         const child = vfs.joinPathSentinel(gpa, root, e.name) catch continue;
         if (e.kind == .directory) {
+            var child_dir = dir.openChild(e.name) catch {
+                gpa.free(child);
+                continue;
+            };
             if (std.mem.eql(u8, e.name, ".zig-cache")) {
-                const dup = gpa.dupeZ(u8, child) catch continue;
-                add(list, dup, .local_cache, io, gpa, home) catch gpa.free(dup);
+                const parent = dir.openChild(".") catch {
+                    child_dir.close();
+                    gpa.free(child);
+                    continue;
+                };
+                add(list, child, .local_cache, parent, child_dir, io, gpa, home) catch {};
+                gpa.free(child);
             } else if (opts.include_out and std.mem.eql(u8, e.name, "zig-out")) {
-                const dup = gpa.dupeZ(u8, child) catch continue;
-                add(list, dup, .out_dir, io, gpa, home) catch gpa.free(dup);
+                const parent = dir.openChild(".") catch {
+                    child_dir.close();
+                    gpa.free(child);
+                    continue;
+                };
+                add(list, child, .out_dir, parent, child_dir, io, gpa, home) catch {};
+                gpa.free(child);
             } else {
-                subdirs.append(gpa, child) catch {
+                subdirs.append(gpa, .{ .path = child, .dir = child_dir }) catch {
+                    child_dir.close();
                     gpa.free(child);
                     continue;
                 };
             }
         } else gpa.free(child);
     }
-    for (subdirs.items) |sd| {
-        collect(io, gpa, home, sd, depth - 1, opts, list);
-        gpa.free(sd);
+    for (subdirs.items) |*subdir| {
+        collectOpen(io, gpa, home, subdir.path, &subdir.dir, depth - 1, opts, list);
     }
+}
+
+/// Recursively collects cache directories under `root`, up to `depth`.
+fn collect(io: std.Io, gpa: Allocator, home: []const u8, root: [:0]const u8, depth: usize, opts: Options, list: *std.ArrayList(Target)) void {
+    var dir = vfs.AnchoredDir.openFollow(io, root) catch return;
+    defer dir.close();
+    collectOpen(io, gpa, home, root, &dir, depth, opts, list);
+}
+
+const OpenTarget = struct {
+    parent: vfs.AnchoredDir,
+    dir: vfs.AnchoredDir,
+};
+
+/// Resolves the caller-supplied parent once, then opens the target relative to
+/// it without following a final symlink.
+fn openTarget(io: std.Io, path: []const u8) ?OpenTarget {
+    const parent_path = std.fs.path.dirname(path) orelse ".";
+    const name = std.fs.path.basename(path);
+    var parent = vfs.AnchoredDir.openFollow(io, parent_path) catch return null;
+    const dir = parent.openChild(name) catch {
+        parent.close();
+        return null;
+    };
+    return .{ .parent = parent, .dir = dir };
 }
 
 /// The root itself may BE a cache directory (when the user points --cache-root
@@ -269,19 +327,36 @@ fn collectSelf(io: std.Io, gpa: Allocator, home: []const u8, root: [:0]const u8,
     const name = std.fs.path.basename(root);
     if (std.mem.eql(u8, name, ".zig-cache")) {
         const dup = gpa.dupeZ(u8, root) catch return;
-        add(list, dup, .local_cache, io, gpa, home) catch gpa.free(dup);
+        defer gpa.free(dup);
+        const opened = openTarget(io, root) orelse {
+            return;
+        };
+        add(list, dup, .local_cache, opened.parent, opened.dir, io, gpa, home) catch {};
     } else if (opts.include_out and std.mem.eql(u8, name, "zig-out")) {
         const dup = gpa.dupeZ(u8, root) catch return;
-        add(list, dup, .out_dir, io, gpa, home) catch gpa.free(dup);
+        defer gpa.free(dup);
+        const opened = openTarget(io, root) orelse {
+            return;
+        };
+        add(list, dup, .out_dir, opened.parent, opened.dir, io, gpa, home) catch {};
     }
 }
 
-fn add(list: *std.ArrayList(Target), path: [:0]const u8, kind: Kind, io: std.Io, gpa: Allocator, home: []const u8) !void {
+fn add(list: *std.ArrayList(Target), path: [:0]const u8, kind: Kind, parent_arg: vfs.AnchoredDir, dir_arg: vfs.AnchoredDir, io: std.Io, gpa: Allocator, home: []const u8) !void {
+    var parent = parent_arg;
+    errdefer parent.close();
+    var dir = dir_arg;
+    errdefer dir.close();
     const target_path = gpa.dupe(u8, path) catch return error.OutOfMemory;
-    const size = dirSize(io, path);
+    errdefer gpa.free(target_path);
+    var size_dir = try dir.openChild(".");
+    defer size_dir.close();
+    const size = dirSize(&size_dir);
     const protected = if (kind == .out_dir) hasInstallLink(io, gpa, home, target_path) else false;
-    const active = hasLockFile(io, target_path) or procsHomeActive(io, gpa, target_path, kind);
-    try list.append(gpa, .{ .path = target_path, .kind = kind, .size = size, .protected = protected, .active = active });
+    var lock_dir = try dir.openChild(".");
+    defer lock_dir.close();
+    const active = hasLockFile(&lock_dir) or procsHomeActive(io, gpa, target_path, kind);
+    try list.append(gpa, .{ .path = target_path, .dir = dir, .parent = parent, .kind = kind, .size = size, .protected = protected, .active = active });
 }
 
 /// `du`-style: 1.5G, 367M, 79K, 512. One decimal below 10.
@@ -299,38 +374,40 @@ pub fn humanSize(out: []u8, bytes: u64) []const u8 {
     return std.fmt.bufPrint(out, "{d}B", .{bytes}) catch "?";
 }
 
-/// Deletes a whole tree, files first. Returns bytes freed (from the size we
-/// already measured) or an error count.
-fn deleteTree(io: std.Io, gpa: Allocator, path: []const u8) usize {
-    var removed: usize = 0;
-    var stream = vfs.DirStream.open(io, z(path)) catch return 0;
-    defer stream.close();
-    var names: std.ArrayList([:0]const u8) = .empty;
-    defer names.deinit(gpa);
+/// Deletes the contents of an already-authorized directory handle. Every
+/// descendant directory is opened relative to its parent without following
+/// symlinks, so concurrent pathname replacements cannot escape the tree.
+fn deleteTree(dir: *vfs.AnchoredDir) bool {
+    var complete = true;
+    var iterator = dir.iterator();
     while (true) {
-        const entry = stream.next() catch break;
+        const entry = iterator.next(dir.io) catch return false;
         const e = entry orelse break;
         if (std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
-        const child = vfs.joinPathSentinel(gpa, path, e.name) catch continue;
-        defer gpa.free(child);
         switch (e.kind) {
             .directory => {
-                removed += deleteTree(io, gpa, child);
-                names.append(gpa, child) catch {};
+                var child = dir.openChild(e.name) catch {
+                    complete = false;
+                    continue;
+                };
+                const child_complete = deleteTree(&child);
+                child.close();
+                if (!child_complete) complete = false;
+                dir.deleteDir(e.name) catch {
+                    complete = false;
+                };
             },
             .file => {
-                std.Io.Dir.deleteFileAbsolute(io, child) catch {};
-                removed += 1;
+                dir.deleteFile(e.name) catch {
+                    complete = false;
+                };
             },
-            else => {},
+            // Preserve the existing policy of never deleting symlinks or
+            // special entries; importantly, they are never opened either.
+            else => complete = false,
         }
     }
-    // el directorio ya está vacío de ficheros: quitar los subdirectorios
-    for (names.items) |sd| {
-        std.Io.Dir.deleteDirAbsolute(io, sd) catch {};
-    }
-    std.Io.Dir.deleteDirAbsolute(io, path) catch {};
-    return removed;
+    return complete;
 }
 
 /// Lee UNA línea de stdin, byte a byte. `readStreaming` devuelve de golpe todo
@@ -373,8 +450,21 @@ const sel_max = 512;
 pub const Selection = struct {
     items: [sel_max]usize = undefined,
     len: usize = 0,
+    /// True when a valid index could not fit; callers must reject the result.
+    overflowed: bool = false,
+
+    fn append(self: *Selection, index: usize) bool {
+        if (self.len >= self.items.len) {
+            self.overflowed = true;
+            return false;
+        }
+        self.items[self.len] = index;
+        self.len += 1;
+        return true;
+    }
 
     pub fn slice(self: *const Selection) []const usize {
+        if (self.overflowed or self.len > self.items.len) return self.items[0..0];
         return self.items[0..self.len];
     }
 };
@@ -396,8 +486,7 @@ pub fn parseSelection(input: []const u8, count: usize, flags: []const Risk) Sele
         var i: usize = 0;
         while (i < count) : (i += 1) {
             if (only_safe and (flags[i].protected or flags[i].active)) continue;
-            if (out.len < sel_max) out.items[out.len] = i;
-            out.len += 1;
+            if (!out.append(i)) return out;
         }
         return out;
     }
@@ -411,17 +500,15 @@ pub fn parseSelection(input: []const u8, count: usize, flags: []const Risk) Sele
                 const b = std.fmt.parseInt(usize, part[d + 1 ..], 10) catch continue;
                 if (b < a) continue;
                 var k = a;
-                while (k <= b and k <= count + 1) : (k += 1) {
-                    if (k >= 1 and k <= count and out.len < sel_max) {
-                out.items[out.len] = k - 1;
-                out.len += 1;
-            }
+                while (k <= b and k <= count) {
+                    if (k >= 1 and !out.append(k - 1)) return out;
+                    if (k == b or k == count) break;
+                    k += 1;
                 }
             }
         } else {
             const n = std.fmt.parseInt(usize, part, 10) catch continue;
-            if (n >= 1 and n <= count and out.len < sel_max) out.items[out.len] = n - 1;
-            if (out.len < sel_max) out.len += 1;
+            if (n >= 1 and n <= count and !out.append(n - 1)) return out;
         }
     }
     return out;
@@ -461,12 +548,54 @@ test "parseSelection: sintaxis de marcado" {
         try std.testing.expectEqual(@as(usize, 4), parseSelection("all", 4, &flags).len);
         try std.testing.expectEqual(@as(usize, 2), parseSelection("safe", 4, &flags).len);
     }
+    {
+        const got = parseSelection("0,5,no-numero", 4, &flags);
+        try std.testing.expectEqual(@as(usize, 0), got.len);
+        try std.testing.expect(!got.overflowed);
+    }
+}
+
+test "parseSelection: rechaza selecciones mayores que su capacidad" {
+    var flags: [sel_max + 1]Risk = undefined;
+    for (&flags) |*flag| flag.* = .{ .protected = false, .active = false };
+
+    var malformed = Selection{};
+    malformed.len = sel_max + 1;
+    try std.testing.expectEqual(@as(usize, 0), malformed.slice().len);
+
+    const at_limit = parseSelection("1-512", flags.len, &flags);
+    try std.testing.expect(!at_limit.overflowed);
+    try std.testing.expectEqual(@as(usize, sel_max), at_limit.len);
+    for (at_limit.slice(), 0..) |idx, expected| {
+        try std.testing.expectEqual(expected, idx);
+        try std.testing.expect(idx < flags.len);
+    }
+
+    flags[sel_max].protected = true;
+    const filtered_to_limit = parseSelection("safe", flags.len, &flags);
+    try std.testing.expect(!filtered_to_limit.overflowed);
+    try std.testing.expectEqual(@as(usize, sel_max), filtered_to_limit.len);
+    flags[sel_max].protected = false;
+
+    for ([_][]const u8{ "all", "todo", "safe", "seguros", "1-513" }) |input| {
+        const got = parseSelection(input, flags.len, &flags);
+        try std.testing.expect(got.overflowed);
+        try std.testing.expectEqual(@as(usize, sel_max), got.len);
+        try std.testing.expectEqual(@as(usize, 0), got.slice().len);
+    }
 }
 
 
 pub fn run(io: std.Io, gpa: Allocator, home: []const u8, opts: Options) u8 {
     var list: std.ArrayList(Target) = .empty;
-    defer list.deinit(gpa);
+    defer {
+        for (list.items) |*target| {
+            target.dir.close();
+            target.parent.close();
+            gpa.free(target.path);
+        }
+        list.deinit(gpa);
+    }
 
     for (opts.roots) |root| {
         collect(io, gpa, home, root, opts.depth + 1, opts, &list);
@@ -478,7 +607,9 @@ pub fn run(io: std.Io, gpa: Allocator, home: []const u8, opts: Options) u8 {
             gpa.free(gc);
             if (gz) |zc| {
                 defer gpa.free(zc);
-                add(&list, zc, .global_cache, io, gpa, home) catch {};
+                if (openTarget(io, zc)) |opened| {
+                    add(&list, zc, .global_cache, opened.parent, opened.dir, io, gpa, home) catch {};
+                }
             }
         }
     }
@@ -528,17 +659,32 @@ pub fn run(io: std.Io, gpa: Allocator, home: []const u8, opts: Options) u8 {
     var selection: []const usize = &.{};
     if (opts.force) {
         const chosen = parseSelection("safe", flags.len, flags);
+        if (chosen.overflowed) {
+            W.s(io, "\n  error: demasiadas caches seleccionadas (máximo 512); no se borró nada\n");
+            return 2;
+        }
         const own = gpa.dupe(usize, chosen.slice()) catch return 2;
         selection = own;
     } else {
         var buf2: [128]u8 = undefined;
         const chosen = parseSelection(readLine(io, &buf2), flags.len, flags);
+        if (chosen.overflowed) {
+            W.s(io, "\n  error: demasiadas caches seleccionadas (máximo 512); no se borró nada\n");
+            return 2;
+        }
         if (chosen.len == 0) {
             W.s(io, "\n  cancelado: no se borró nada\n");
             return 1;
         }
         const own = gpa.dupe(usize, chosen.slice()) catch return 2;
         selection = own;
+    }
+
+    for (selection) |idx| {
+        if (idx >= list.items.len) {
+            W.s(io, "\n  error: selección de cache inválida; no se borró nada\n");
+            return 2;
+        }
     }
 
     // --- confirmacion final, con la seleccion ya hecha ---
@@ -559,12 +705,21 @@ pub fn run(io: std.Io, gpa: Allocator, home: []const u8, opts: Options) u8 {
     var freed: u64 = 0;
     var failed: usize = 0;
     for (selection) |idx| {
-        const t = list.items[idx];
-        const n = deleteTree(io, gpa, t.path);
-        if (n == 0 and vfs.stat(io, t.path, false) != null) {
+        const t = &list.items[idx];
+        const complete = deleteTree(&t.dir);
+        // Closing first also permits directory removal on platforms that do
+        // not allow an open directory handle to be unlinked. The unlink stays
+        // relative to the retained parent and is never recursive.
+        t.dir.close();
+        if (!complete) {
             failed += 1;
             W.f(io, "  NO se pudo borrar: {s}\n", .{t.path});
         } else {
+            t.parent.deleteDir(std.fs.path.basename(t.path)) catch {
+                failed += 1;
+                W.f(io, "  NO se pudo borrar: {s}\n", .{t.path});
+                continue;
+            };
             freed += t.size;
             W.f(io, "  borrado: {s} ({s})", .{ t.path, humanSize(&buf, t.size) });
         }
@@ -584,4 +739,67 @@ test "humanSize: formato tipo du" {
     try std.testing.expectEqualStrings("385M", humanSize(&buf, 367 * 1024 * 1024));
     try std.testing.expectEqualStrings("83M", humanSize(&buf, 79 * 1024 * 1024));
     try std.testing.expectEqualStrings("4.1K", humanSize(&buf, 4096));
+}
+
+test "cache cleanup stays on the reviewed directory after a symlink swap" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "approved", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "approved/cache.bin", .data = "cache" });
+    try tmp.dir.createDir(io, "outside", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/keep.txt", .data = "keep" });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const approved_path = try std.fmt.bufPrintZ(&path_buf, ".zig-cache/tmp/{s}/approved", .{tmp.sub_path[0..]});
+    var opened = openTarget(io, approved_path).?;
+    defer {
+        opened.dir.close();
+        opened.parent.close();
+    }
+
+    try tmp.dir.rename("approved", tmp.dir, "reviewed", io);
+    try tmp.dir.symLink(io, "outside", "approved", .{});
+
+    try std.testing.expect(deleteTree(&opened.dir));
+    const outside = try tmp.dir.statFile(io, "outside/keep.txt", .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(u64, 4), outside.size);
+}
+
+test "cache cleanup refuses a symlink target root" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "outside", .default_dir);
+    try tmp.dir.symLink(io, "outside", ".zig-cache", .{});
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_path = try std.fmt.bufPrintZ(&path_buf, ".zig-cache/tmp/{s}/.zig-cache", .{tmp.sub_path[0..]});
+    try std.testing.expect(openTarget(io, cache_path) == null);
+}
+
+test "cache cleanup still removes an ordinary cache tree" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "ordinary", .default_dir);
+    try tmp.dir.createDir(io, "ordinary/nested", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ordinary/nested/cache.bin", .data = "cache" });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_path = try std.fmt.bufPrintZ(&path_buf, ".zig-cache/tmp/{s}/ordinary", .{tmp.sub_path[0..]});
+    var opened = openTarget(io, cache_path).?;
+    defer {
+        opened.dir.close();
+        opened.parent.close();
+    }
+
+    try std.testing.expect(deleteTree(&opened.dir));
+    opened.dir.close();
+    try opened.parent.deleteDir("ordinary");
+    try std.testing.expect(vfs.stat(io, cache_path, false) == null);
 }

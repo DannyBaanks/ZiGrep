@@ -376,11 +376,43 @@ fn appendInt(out: *std.ArrayList(u8), gpa: Allocator, value: usize) Allocator.Er
     try out.appendSlice(gpa, t);
 }
 
-/// Comillas JSON con escapes: `"` `\` y los controles (< 0x20). El resto de
-/// bytes sale tal cual (la salida es UTF-8, igual que el fichero leído).
+fn appendByteEscape(out: *std.ArrayList(u8), gpa: Allocator, byte: u8) Allocator.Error!void {
+    var buf: [6]u8 = undefined;
+    const escape = std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{byte}) catch unreachable;
+    try out.appendSlice(gpa, escape);
+}
+
+fn validUtf8SequenceLen(s: []const u8) usize {
+    const len: usize = if (s[0] >= 0xc2 and s[0] <= 0xdf)
+        2
+    else if (s[0] >= 0xe0 and s[0] <= 0xef)
+        3
+    else if (s[0] >= 0xf0 and s[0] <= 0xf4)
+        4
+    else
+        return 0;
+    if (s.len < len or !std.unicode.utf8ValidateSlice(s[0..len])) return 0;
+    return len;
+}
+
+/// Comillas JSON con escapes para sintaxis, controles y bytes que no formen
+/// UTF-8 válido. Las secuencias UTF-8 válidas se conservan byte por byte.
 pub fn appendJsonString(out: *std.ArrayList(u8), gpa: Allocator, s: []const u8) Allocator.Error!void {
     try out.append(gpa, '"');
-    for (s) |c| {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c >= 0x80) {
+            const len = validUtf8SequenceLen(s[i..]);
+            if (len == 0) {
+                try appendByteEscape(out, gpa, c);
+                i += 1;
+            } else {
+                try out.appendSlice(gpa, s[i .. i + len]);
+                i += len;
+            }
+            continue;
+        }
         switch (c) {
             '"' => try out.appendSlice(gpa, "\\\""),
             '\\' => try out.appendSlice(gpa, "\\\\"),
@@ -391,14 +423,13 @@ pub fn appendJsonString(out: *std.ArrayList(u8), gpa: Allocator, s: []const u8) 
             0x0c => try out.appendSlice(gpa, "\\f"),
             else => {
                 if (c < 0x20) {
-                    var buf: [6]u8 = undefined;
-                    const t = std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c}) catch unreachable;
-                    try out.appendSlice(gpa, t);
+                    try appendByteEscape(out, gpa, c);
                 } else {
                     try out.append(gpa, c);
                 }
             },
         }
+        i += 1;
     }
     try out.append(gpa, '"');
 }
@@ -408,6 +439,42 @@ test "appendJsonString: escapes los caracteres JSON" {
     defer out.deinit(std.testing.allocator);
     try appendJsonString(&out, std.testing.allocator, "a\"b\\c\nd\x01");
     try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\\u0001\"", out.items);
+}
+
+test "appendJsonString: conserva UTF-8 y escapa cada byte malformado" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    try appendJsonString(&out, std.testing.allocator, "ñ€\xff\x80\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80\xe2\x82");
+    try std.testing.expectEqualStrings("\"ñ€\\u00ff\\u0080\\u00c0\\u00af\\u00ed\\u00a0\\u0080\\u00f4\\u0090\\u0080\\u0080\\u00e2\\u0082\"", out.items);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
+}
+
+test "emisores JSON: paths y contenido malformados quedan en UTF-8 válido" {
+    const gpa = std.testing.allocator;
+    const path = "bad\xff.txt";
+    const line = "HIT \x80";
+    const ev: LineEvent = .{ .path = path, .line_no = 1, .line_start = 0, .line_bytes = line, .span = .{ .start = 0, .end = 3 }, .kind = .match, .text = line };
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try emitLineEvent(&out, gpa, ev);
+    try std.testing.expectEqualStrings(
+        \\{"schema":"zgrep/1","type":"match","path":"bad\u00ff.txt","line":1,"column":1,"byte_start":0,"byte_end":3,"match":"HIT","text":"HIT \u0080","inverted":false}
+        \\
+    , out.items);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
+
+    out.clearRetainingCapacity();
+    compact = true;
+    defer compact = false;
+    try emitCompactFileHeader(&out, gpa, path, null);
+    try emitLineEvent(&out, gpa, ev);
+    try std.testing.expectEqualStrings(
+        \\{"path":"bad\u00ff.txt"}
+        \\["m",1,1,0,3,"HIT \u0080"]
+        \\
+    , out.items);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
 }
 
 test "emitLineEvent: match con span, bytes absolutos e inverted=false" {

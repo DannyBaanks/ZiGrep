@@ -130,6 +130,60 @@ pub const Match = struct {
     }
 };
 
+/// Non-overlapping leftmost-longest matches over one record. Regex boundary
+/// ends are prepared once and then consumed in start order, so occurrence,
+/// replacement, color and match-count modes never restart the regex per match.
+pub const SpanIterator = struct {
+    searcher: *const Searcher,
+    hay: []const u8,
+    next_from: usize,
+    gpa: Allocator,
+    regex_ends: ?[]usize = null,
+    done: bool = false,
+
+    pub fn deinit(self: *SpanIterator) void {
+        if (self.regex_ends) |ends| self.gpa.free(ends);
+        self.regex_ends = null;
+        self.done = true;
+    }
+
+    pub fn next(self: *SpanIterator) ?Match {
+        if (self.done) return null;
+        if (self.regex_ends) |ends| {
+            var p = self.next_from;
+            while (p < ends.len) : (p += 1) {
+                const end = ends[p];
+                if (end == regex.no_match_end) continue;
+                self.advance(p, end);
+                return .{ .start = p, .end = end };
+            }
+            self.done = true;
+            return null;
+        }
+        if (self.searcher.kind == .never) {
+            self.done = true;
+            return null;
+        }
+        const start = self.searcher.find(self.hay, self.next_from) orelse {
+            self.done = true;
+            return null;
+        };
+        const end = start + self.searcher.needle.len;
+        self.advance(start, end);
+        return .{ .start = start, .end = end };
+    }
+
+    fn advance(self: *SpanIterator, start: usize, end: usize) void {
+        if (end > start) {
+            self.next_from = end;
+        } else if (start < self.hay.len) {
+            self.next_from = start + 1;
+        } else {
+            self.done = true;
+        }
+    }
+};
+
 pub const Searcher = struct {
     needle: []const u8,
     algo: Algo,
@@ -321,27 +375,33 @@ pub const Searcher = struct {
     ///
     /// The span-aware twin of `find`: `find` answers "does this line match"
     /// and collapses the instant it does (so it cannot say where the match
-    /// started); this one keeps both ends because it drives the DFA through
-    /// the no-injection table (`Dfa.nextMatch`). Zero-width matches are
-    /// returned too (start == end); callers that model `grep -o` drop them.
+    /// started); this one reads both ends from the NFA boundary table.
+    /// Zero-width matches are returned too (start == end); callers that model
+    /// `grep -o` drop them.
     /// `-U`: the first match over the whole buffer (may span newlines).
     pub fn findSpan(self: *const Searcher, hay: []const u8, from: usize) ?Match {
         return self.matchSpan(hay, from);
     }
 
-    pub fn matchSpan(self: *const Searcher, hay: []const u8, from: usize) ?Match {
-        if (self.kind == .never) return null;
-        if (self.kind == .literal) {
-            const m = self.find(hay, from) orelse return null;
-            return .{ .start = m, .end = m + self.needle.len };
+    pub fn spanIterator(self: *const Searcher, gpa: Allocator, hay: []const u8, from: usize) Allocator.Error!SpanIterator {
+        var it: SpanIterator = .{
+            .searcher = self,
+            .hay = hay,
+            .next_from = from,
+            .gpa = gpa,
+            .done = from > hay.len,
+        };
+        if (!it.done and self.kind == .regex) {
+            const dfa = try regex.threadDfa(self.prog.?);
+            it.regex_ends = try dfa.spanEnds(gpa, hay, hay.len, self.multiline);
         }
-        const dfa = regex.threadDfa(self.prog.?) catch return null;
-        const span = if (self.multiline)
-            dfa.nextMatchMulti(hay, from, hay.len)
-        else
-            dfa.nextMatch(hay, from, hay.len);
-        const sp = span orelse return null;
-        return .{ .start = sp.start, .end = sp.end };
+        return it;
+    }
+
+    pub fn matchSpan(self: *const Searcher, hay: []const u8, from: usize) ?Match {
+        var it = self.spanIterator(std.heap.page_allocator, hay, from) catch return null;
+        defer it.deinit();
+        return it.next();
     }
 
     fn findRaw(self: *const Searcher, hay: []const u8, start: usize) ?usize {
@@ -1095,6 +1155,31 @@ test "find: empty needle matches at every position" {
     try std.testing.expectEqual(@as(?usize, 0), s.find("abc", 0));
     try std.testing.expectEqual(@as(?usize, 3), s.find("abc", 3));
     try std.testing.expectEqual(@as(?usize, null), s.find("abc", 4));
+}
+
+test "regex span iterator reuses persistent-alternative boundaries" {
+    // Every `a` is a complete match, while `a.*z` stays live to the end. A
+    // per-match suffix replay is quadratic here; one boundary table yields
+    // the same four non-overlapping leftmost-longest spans.
+    const s = try build(std.heap.page_allocator, &.{"a.*z|a"}, .{});
+    var matches = try s.spanIterator(std.testing.allocator, "aaaa", 0);
+    defer matches.deinit();
+    for (0..4) |start| {
+        const m = matches.next().?;
+        try std.testing.expectEqual(start, m.start);
+        try std.testing.expectEqual(start + 1, m.end);
+    }
+    try std.testing.expectEqual(@as(?Match, null), matches.next());
+}
+
+test "regex span iterator keeps multiline anchors" {
+    const s = try build(std.heap.page_allocator, &.{"^a+$"}, .{ .multiline = true });
+    var matches = try s.spanIterator(std.testing.allocator, "x\naaa\nx", 0);
+    defer matches.deinit();
+    const m = matches.next().?;
+    try std.testing.expectEqual(@as(usize, 2), m.start);
+    try std.testing.expectEqual(@as(usize, 5), m.end);
+    try std.testing.expectEqual(@as(?Match, null), matches.next());
 }
 
 test "find: differential against naive for random haystacks" {
