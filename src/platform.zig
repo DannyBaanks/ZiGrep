@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const Allocator = std.mem.Allocator;
 
 /// Maximum path length used by the zero-allocation stack path buffers.
 /// Windows accepts longer paths; the callers fall back to the heap when
@@ -46,6 +47,89 @@ pub var stdout_sink: ?StdoutSink = null;
 /// is enough to keep the prefix first.
 pub var stdout_prefix: []const u8 = "";
 pub var stdout_prefix_pending: std.atomic.Value(bool) = .init(false);
+
+const hex = "0123456789abcdef";
+
+fn validUtf8SequenceLen(bytes: []const u8) usize {
+    if (bytes.len == 0) return 0;
+    const len: usize = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return 0;
+    if (len > bytes.len) return 0;
+    _ = std.unicode.utf8Decode(bytes[0..len]) catch return 0;
+    return len;
+}
+
+fn appendEscapedByte(out: *std.ArrayList(u8), gpa: Allocator, byte: u8) Allocator.Error!void {
+    try out.appendSlice(gpa, &.{ '\\', 'x', hex[byte >> 4], hex[byte & 0x0f] });
+}
+
+/// Appends untrusted terminal text while making C0, DEL, and C1 controls
+/// visible. Valid non-control UTF-8 is preserved byte-for-byte; malformed
+/// high bytes are also preserved unless they are standalone C1 controls.
+/// Trusted formatting controls (record separators and colour) are appended by
+/// callers separately. `raw_output` is the explicit byte-preserving opt-in.
+pub fn appendTerminalSafe(
+    out: *std.ArrayList(u8),
+    gpa: Allocator,
+    bytes: []const u8,
+    raw_output: bool,
+) Allocator.Error!void {
+    if (raw_output) {
+        try out.appendSlice(gpa, bytes);
+        return;
+    }
+
+    var run_start: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const byte = bytes[i];
+        var control_len: usize = 0;
+        if (byte < 0x20 or byte == 0x7f) {
+            control_len = 1;
+        } else if (byte < 0x80) {
+            i += 1;
+            continue;
+        } else {
+            const utf8_len = validUtf8SequenceLen(bytes[i..]);
+            if (utf8_len > 0) {
+                // U+0080..U+009F are the C1 controls in canonical UTF-8.
+                if (utf8_len == 2 and byte == 0xc2 and bytes[i + 1] >= 0x80 and bytes[i + 1] <= 0x9f) {
+                    control_len = 2;
+                } else {
+                    i += utf8_len;
+                    continue;
+                }
+            } else if (byte >= 0x80 and byte <= 0x9f) {
+                control_len = 1;
+            } else {
+                i += 1;
+                continue;
+            }
+        }
+
+        if (run_start < i) try out.appendSlice(gpa, bytes[run_start..i]);
+        for (bytes[i .. i + control_len]) |control| try appendEscapedByte(out, gpa, control);
+        i += control_len;
+        run_start = i;
+    }
+    if (run_start < bytes.len) try out.appendSlice(gpa, bytes[run_start..]);
+}
+
+/// Writes one diagnostic containing an untrusted path without allowing that
+/// path to become terminal instructions. Prefix and suffix are trusted text.
+pub fn writeStderrPath(
+    gpa: Allocator,
+    prefix: []const u8,
+    path: []const u8,
+    suffix: []const u8,
+    raw_output: bool,
+) void {
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(gpa);
+    line.appendSlice(gpa, prefix) catch return;
+    appendTerminalSafe(&line, gpa, path, raw_output) catch return;
+    line.appendSlice(gpa, suffix) catch return;
+    writeStderrLine(line.items);
+}
 
 pub fn writeStdout(io: std.Io, bytes: []const u8) bool {
     if (bytes.len > 0 and stdout_prefix_pending.swap(false, .acq_rel)) {
@@ -94,4 +178,21 @@ pub fn writeStdoutRaw(io: std.Io, bytes: []const u8) bool {
 
     std.Io.File.stdout().writeStreamingAll(io, bytes) catch return false;
     return true;
+}
+
+test "terminal-safe text escapes controls and preserves UTF-8" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+
+    try appendTerminalSafe(&out, std.testing.allocator, "plain\t\x1b]52;c;value\x07\r\x08\x7f\xc2\x9b \xd0\x80 \x9b", false);
+    try std.testing.expectEqualStrings("plain\\x09\\x1b]52;c;value\\x07\\x0d\\x08\\x7f\\xc2\\x9b \xd0\x80 \\x9b", out.items);
+}
+
+test "raw terminal text preserves bytes" {
+    const input = "plain\x1b]0;title\x07\r\x08\x9b";
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+
+    try appendTerminalSafe(&out, std.testing.allocator, input, true);
+    try std.testing.expectEqualSlices(u8, input, out.items);
 }

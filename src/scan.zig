@@ -99,6 +99,9 @@ pub const ScanConfig = struct {
     multiline: bool = false,
     /// `--json`: structured output (JSONL, schema zgrep/1) instead of text.
     json: bool = false,
+    /// `--raw-output`: preserve path and match bytes in text output. The
+    /// default makes terminal controls visible instead of executing them.
+    raw_output: bool = false,
     /// `--stop-on-nonmatch`: stop once a non-matching line follows a match.
     stop_on_nonmatch: bool = false,
     /// `--encoding`: how bytes become the haystack.
@@ -243,32 +246,26 @@ fn emitLine(
     // With `--heading` the path went on its own header line, so the per-line
     // prefix is off.
     const with_path = show_path and !heading_mode;
-    const path_extra: usize = if (with_path) path.len + 1 else 0;
-    const line_extra: usize = if (show_line_no) 24 else 0;
-    const off_extra: usize = if (byte_offset) |_| 24 else 0;
-    const needed = path_extra + line_extra + off_extra + 1 + text.len + 1;
-    try out.ensureUnusedCapacity(gpa, needed);
-
     if (with_path) {
-        out.appendSliceAssumeCapacity(path);
+        try platform.appendTerminalSafe(out, gpa, path, config.raw_output);
         // The NUL after the path belongs to `-Z` (--null). `--null-data` (-z)
         // only changes the RECORD separator: the field separators stay ':'.
-        out.appendAssumeCapacity(if (null_filename) 0 else sep);
+        try out.append(gpa, if (null_filename) 0 else sep);
     }
     if (show_line_no) {
         var buf: [24]u8 = undefined;
         const s = std.fmt.bufPrint(&buf, "{d}", .{line_no}) catch unreachable;
-        out.appendSliceAssumeCapacity(s);
-        out.appendAssumeCapacity(sep);
+        try out.appendSlice(gpa, s);
+        try out.append(gpa, sep);
     }
     if (byte_offset) |bo| {
         var buf: [24]u8 = undefined;
         const s = std.fmt.bufPrint(&buf, "{d}", .{bo}) catch unreachable;
-        out.appendSliceAssumeCapacity(s);
-        out.appendAssumeCapacity(sep);
+        try out.appendSlice(gpa, s);
+        try out.append(gpa, sep);
     }
-    out.appendSliceAssumeCapacity(text);
-    out.appendAssumeCapacity(out_sep);
+    try platform.appendTerminalSafe(out, gpa, text, config.raw_output);
+    try out.append(gpa, out_sep);
 }
 
 /// The visible end of the line that starts at `from`: the position of the
@@ -281,8 +278,8 @@ fn visibleLineEnd(data: []const u8, from: usize, crlf: bool) usize {
 }
 
 /// `--heading`: the header line that replaces the per-line path prefix.
-fn emitHeading(out: *std.ArrayList(u8), gpa: Allocator, path: []const u8) Allocator.Error!void {
-    try out.appendSlice(gpa, path);
+fn emitHeading(out: *std.ArrayList(u8), gpa: Allocator, path: []const u8, raw_output: bool) Allocator.Error!void {
+    try platform.appendTerminalSafe(out, gpa, path, raw_output);
     try out.append(gpa, '\n');
 }
 
@@ -303,9 +300,10 @@ fn emitPrefix(
     null_filename: bool,
     colored: bool,
     byte_offset: ?usize,
+    raw_output: bool,
 ) Allocator.Error!void {
     if (show_path and !heading_mode) {
-        try out.appendSlice(gpa, path);
+        try platform.appendTerminalSafe(out, gpa, path, raw_output);
         try out.append(gpa, if (null_filename) 0 else sep);
     }
     if (show_line_no) {
@@ -359,8 +357,8 @@ fn emitMatches(
             // `-b -o`: grep prints the offset of the MATCH, absolute in the
             // file, so it is line_start + m.start.
             const off: ?usize = if (cfg.byte_offset) line_start + m.start else null;
-            try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', line_no, cfg.null_filename, cfg.color, off);
-            try out.appendSlice(gpa, if (cfg.replace) |rep| rep else line[m.start..m.end]);
+            try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', line_no, cfg.null_filename, cfg.color, off, cfg.raw_output);
+            try platform.appendTerminalSafe(out, gpa, if (cfg.replace) |rep| rep else line[m.start..m.end], cfg.raw_output);
             try out.append(gpa, out_sep);
         }
         from = if (m.end == m.start) m.start + 1 else m.end;
@@ -413,7 +411,7 @@ fn emitReplacedLine(
         return;
     }
     const off: ?usize = if (cfg.byte_offset) line_start else null;
-    try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', line_no, cfg.null_filename, cfg.color, off);
+    try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', line_no, cfg.null_filename, cfg.color, off, cfg.raw_output);
     var from: usize = 0;
     while (from <= line.len) {
         const m = searcher.matchSpan(line, from) orelse break;
@@ -421,11 +419,11 @@ fn emitReplacedLine(
             from = m.start + 1;
             continue;
         }
-        try out.appendSlice(gpa, line[from..m.start]);
-        try out.appendSlice(gpa, rep);
+        try platform.appendTerminalSafe(out, gpa, line[from..m.start], cfg.raw_output);
+        try platform.appendTerminalSafe(out, gpa, rep, cfg.raw_output);
         from = m.end;
     }
-    if (from <= line.len) try out.appendSlice(gpa, line[from..]);
+    if (from <= line.len) try platform.appendTerminalSafe(out, gpa, line[from..], cfg.raw_output);
     try out.append(gpa, out_sep);
 }
 
@@ -481,8 +479,8 @@ fn emitSpanOnce(
         return;
     }
     const off: ?usize = if (cfg.byte_offset) line_start else null;
-    try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', line_no, cfg.null_filename, cfg.color, off);
-    try out.appendSlice(gpa, text);
+    try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', line_no, cfg.null_filename, cfg.color, off, cfg.raw_output);
+    try platform.appendTerminalSafe(out, gpa, text, cfg.raw_output);
     try out.append(gpa, out_sep);
 }
 
@@ -517,7 +515,7 @@ fn emitLineSpanned(
     }
     // With `--heading` the path is on its own line, so no per-line prefix.
     if (show_path and !heading_mode) {
-        try out.appendSlice(gpa, path);
+        try platform.appendTerminalSafe(out, gpa, path, cfg.raw_output);
         try out.append(gpa, if (cfg.null_filename) 0 else ':');
     }
     if (cfg.show_line_no) {
@@ -538,7 +536,7 @@ fn emitLineSpanned(
         try out.appendSlice(gpa, c);
     }
     if (!cfg.color) {
-        try out.appendSlice(gpa, line);
+        try platform.appendTerminalSafe(out, gpa, line, cfg.raw_output);
         try out.append(gpa, out_sep);
         return;
     }
@@ -549,13 +547,13 @@ fn emitLineSpanned(
             from = m.start + 1;
             continue;
         }
-        try out.appendSlice(gpa, line[from..m.start]);
+        try platform.appendTerminalSafe(out, gpa, line[from..m.start], cfg.raw_output);
         try out.appendSlice(gpa, color_match);
-        try out.appendSlice(gpa, line[m.start..m.end]);
+        try platform.appendTerminalSafe(out, gpa, line[m.start..m.end], cfg.raw_output);
         try out.appendSlice(gpa, color_off);
         from = m.end;
     }
-    try out.appendSlice(gpa, line[from..]);
+    try platform.appendTerminalSafe(out, gpa, line[from..], cfg.raw_output);
     try out.append(gpa, out_sep);
 }
 
@@ -656,7 +654,7 @@ fn scanBufferLines(
 
             if (mode == .lines) {
                 if (heading_mode and !config.json and !printed_any) {
-                    try emitHeading(out, gpa, path);
+                    try emitHeading(out, gpa, path, config.raw_output);
                     printed_any = true;
                 }
                 if (config.multiline) {
@@ -722,7 +720,7 @@ fn scanBufferLines(
                 if (res.lines >= mc) maxed = true;
             }
         } else if (config.passthru and mode == .lines and !selected) {
-            // --passthru prints the non-matching lines untouched; with -r the
+            // --passthru prints the complete non-matching lines; with -r the
             // matches of the matching lines were already substituted above.
             // In --json a passthru line is its own event type (schema zgrep/1
             // declares `passthru`), never a `match`: an agent that filters on
@@ -906,14 +904,12 @@ pub fn searchBytes(
     return .{ .br = try scanBuffer(gpa, data[0..cut], searcher, path, show_path, mode, config, out), .searched = cut };
 }
 
-/// `zgrep: P: binary file VERB (FORMAT)` on stderr, as one write.
-fn binaryNotice(path: []const u8, verb: []const u8, kind: usize) void {
-    var buf: [4096]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "zgrep: {s}: binary file {s} ({s})\n", .{ path, verb, binaryKindName(kind) }) catch {
-        std.debug.print("zgrep: {s}: binary file {s} ({s})\n", .{ path, verb, binaryKindName(kind) });
-        return;
-    };
-    platform.writeStderrLine(line);
+/// `zgrep: P: binary file VERB (FORMAT)` on stderr, as one write. The path is
+/// terminal-safe by default and only byte-preserving under `--raw-output`.
+fn binaryNotice(gpa: Allocator, path: []const u8, verb: []const u8, kind: usize, raw_output: bool) void {
+    var suffix_buf: [128]u8 = undefined;
+    const suffix = std.fmt.bufPrint(&suffix_buf, ": binary file {s} ({s})\n", .{ verb, binaryKindName(kind) }) catch unreachable;
+    platform.writeStderrPath(gpa, "zgrep: ", path, suffix, raw_output);
 }
 
 /// A file the rule treats as binary: count it, and report it as the
@@ -937,7 +933,7 @@ fn binaryFile(
             if (config.json) {
                 try out_json.emitBinaryEvent(out, gpa, path, binaryKindName(kind), false, null);
             } else {
-                binaryNotice(path, "skipped", kind);
+                binaryNotice(gpa, path, "skipped", kind, config.raw_output);
             }
         },
         .matches => {
@@ -959,7 +955,7 @@ fn binaryFile(
                 if (config.json) {
                     try out_json.emitBinaryEvent(out, gpa, path, binaryKindName(kind), true, true);
                 } else {
-                    binaryNotice(path, "matches", kind);
+                    binaryNotice(gpa, path, "matches", kind, config.raw_output);
                 }
             }
         },
@@ -1085,11 +1081,11 @@ pub fn scanBuffer(
         }
         if (mode == .lines) {
             if (heading_mode and !config.json and !config.null_filename and !heading_out) {
-                try emitHeading(out, gpa, path);
+                try emitHeading(out, gpa, path, config.raw_output);
                 heading_out = true;
             }
-            // The printed text keeps the CR: `--crlf` changes how a line is
-            // MATCHED (the CR is not part of it), not which bytes come out.
+            // The source slice keeps the CR: `--crlf` changes how a line is
+            // matched, while the text emitter safely represents controls.
             try emitLine(out, gpa, path, show_path, config.show_line_no, ':', line_no, data[line_start..raw_end], config.null_filename, if (config.byte_offset) line_start else null, .match, null, line_start, config);
         }
         if (config.max_count) |mc| {
@@ -1496,7 +1492,7 @@ pub fn finishFile(
     mtime_from: MtimeFrom,
 ) ?linux.E {
     const rows_end = out.items.len;
-    if (emitOncePerFile(out, gpa, path, show_path, mode, res, config.null_filename, config.json)) |e| return e;
+    if (emitOncePerFileConfigured(out, gpa, path, show_path, mode, res, config.null_filename, config.json, config.raw_output)) |e| return e;
     if (!config.json) return null;
     // compact: line rows carry no path, so they need the file header; the
     // -l/-c rows and the `binary` row carry their own path and only get one
@@ -1574,6 +1570,21 @@ pub fn emitOncePerFile(
     null_filename: bool,
     json: bool,
 ) ?linux.E {
+    return emitOncePerFileConfigured(out, gpa, path, show_path, mode, res, null_filename, json, false);
+}
+
+/// Configured variant used by the CLI's explicit byte-preserving mode.
+pub fn emitOncePerFileConfigured(
+    out: *std.ArrayList(u8),
+    gpa: Allocator,
+    path: []const u8,
+    show_path: bool,
+    mode: Mode,
+    res: FileScan,
+    null_filename: bool,
+    json: bool,
+    raw_output: bool,
+) ?linux.E {
     if (json) {
         if (mode == .count or mode == .count_matches) {
             out_json.emitCountEvent(out, gpa, path, if (mode == .count) res.lines else null, if (mode == .count_matches) res.matches else null) catch return .NOMEM;
@@ -1586,16 +1597,16 @@ pub fn emitOncePerFile(
     }
     if (mode == .count or mode == .count_matches) {
         if (show_path) {
-            out.appendSlice(gpa, path) catch return .NOMEM;
+            platform.appendTerminalSafe(out, gpa, path, raw_output) catch return .NOMEM;
             out.append(gpa, if (null_filename) 0 else ':') catch return .NOMEM;
         }
         appendDecimal(out, gpa, if (mode == .count_matches) res.matches else res.lines) catch return .NOMEM;
         out.append(gpa, '\n') catch return .NOMEM;
     } else if (mode == .files and res.matched) {
-        out.appendSlice(gpa, path) catch return .NOMEM;
+        platform.appendTerminalSafe(out, gpa, path, raw_output) catch return .NOMEM;
         out.append(gpa, if (null_filename) 0 else '\n') catch return .NOMEM;
     } else if (mode == .files_without_match and !res.matched) {
-        out.appendSlice(gpa, path) catch return .NOMEM;
+        platform.appendTerminalSafe(out, gpa, path, raw_output) catch return .NOMEM;
         out.append(gpa, if (null_filename) 0 else '\n') catch return .NOMEM;
     }
     return null;
@@ -1757,6 +1768,52 @@ test "scanBuffer: line numbers and content" {
         \\f.txt:3:gamma
         \\
     , got);
+}
+
+test "text output neutralizes terminal controls in paths and matches" {
+    const got = try runWithConfig(
+        "HIT\x1b]0;owned\x07\r\x08\n",
+        "HIT",
+        .lines,
+        .{ .show_line_no = true },
+        "bad\x1b[2J\x9bfile.txt",
+        true,
+    );
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("bad\\x1b[2J\\x9bfile.txt:1:HIT\\x1b]0;owned\\x07\\x0d\\x08\n", got);
+}
+
+test "colour output escapes data controls but keeps trusted styling" {
+    const got = try runWithConfig(
+        "pre HIT\x1b[2J post\n",
+        "HIT",
+        .lines,
+        .{ .color = true },
+        "bad\x1b]0;path\x07.txt",
+        true,
+    );
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("bad\\x1b]0;path\\x07.txt:pre \x1b[01;31mHIT\x1b[0m\\x1b[2J post\n", got);
+}
+
+test "raw output preserves legacy path and match bytes" {
+    const input = "HIT\x1b]0;owned\x07\r\x08\n";
+    const path = "bad\x1b[2J\x9bfile.txt";
+    const got = try runWithConfig(input, "HIT", .lines, .{ .raw_output = true }, path, true);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("bad\x1b[2J\x9bfile.txt:HIT\x1b]0;owned\x07\r\x08\n", got);
+}
+
+test "once-per-file paths use terminal-safe output" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+
+    _ = emitOncePerFile(&out, std.testing.allocator, "bad\x1b[2J.txt", true, .files, .{ .matched = true }, false, false);
+    try std.testing.expectEqualStrings("bad\\x1b[2J.txt\n", out.items);
+
+    out.clearRetainingCapacity();
+    _ = emitOncePerFileConfigured(&out, std.testing.allocator, "bad\x1b[2J.txt", true, .files, .{ .matched = true }, false, false, true);
+    try std.testing.expectEqualStrings("bad\x1b[2J.txt\n", out.items);
 }
 
 test "scanBuffer: one output line per matching line, not per occurrence" {
@@ -2174,16 +2231,16 @@ test "scanBuffer: -z makes NUL the RECORD separator, not the field separator" {
     try std.testing.expectEqualStrings("1:needle\x002:other needle\x00", got);
 }
 
-test "scanBuffer: --crlf counts CRLF lines once and keeps the CR in the output" {
+test "scanBuffer: --crlf counts CRLF lines once and safely represents the CR" {
     // The CR is not part of the line for MATCHING, but it is part of the
-    // bytes of the file, so it goes back out (rg and grep do the same).
+    // bytes of the file, so safe text output represents it visibly.
     // The line numbers used to be 1, 3, 5... because every CRLF was counted
     // twice.
     const data = "needle one\r\nneedle two\r\nplain\r\n";
     {
         const got = try runWithConfig(data, "needle", .lines, .{ .crlf = true, .show_line_no = true }, "f.txt", false);
         defer std.testing.allocator.free(got);
-        try std.testing.expectEqualStrings("1:needle one\r\n2:needle two\r\n", got);
+        try std.testing.expectEqualStrings("1:needle one\\x0d\n2:needle two\\x0d\n", got);
     }
     // Without --crlf the CR is part of the line, so `$` does not match
     // before it. With --crlf it does: the CR is the terminator, not content.
@@ -2209,7 +2266,14 @@ test "scanBuffer: --crlf counts CRLF lines once and keeps the CR in the output" 
         defer out.deinit(std.testing.allocator);
         const searcher = try search.build(arena_inst.allocator(), &.{"needle one$"}, .{ .crlf = true });
         _ = try scanBuffer(std.testing.allocator, data, &searcher, "f.txt", false, .lines, .{ .crlf = true, .show_line_no = true }, &out);
-        try std.testing.expectEqualStrings("1:needle one\r\n", out.items);
+        try std.testing.expectEqualStrings("1:needle one\\x0d\n", out.items);
+    }
+    // Byte-preserving consumers can explicitly retain the previous CRLF
+    // representation.
+    {
+        const got = try runWithConfig(data, "needle", .lines, .{ .crlf = true, .show_line_no = true, .raw_output = true }, "f.txt", false);
+        defer std.testing.allocator.free(got);
+        try std.testing.expectEqualStrings("1:needle one\r\n2:needle two\r\n", got);
     }
 }
 

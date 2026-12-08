@@ -134,6 +134,8 @@ const usage =
     \\      --column     print the 1-based byte column of the first match (rg)
     \\      --color[=WHEN]
     \\                    highlight matches (always|never|auto; auto = never)
+    \\      --raw-output  print paths and matching bytes verbatim; unsafe for
+    \\                    untrusted input displayed in a terminal
     \\      --replace=TEXT
     \\                    with -o semantics, print TEXT instead of each match (rg)
     \\      --passthru   also print the lines that do not match (with -r)
@@ -265,6 +267,18 @@ fn binaryReport(b: BinaryFiles) scan.BinaryReport {
         .binary => .matches,
         .text, .without_match => .off,
     };
+}
+
+fn reportPathError(gpa: Allocator, path: []const u8, error_name: []const u8, raw_output: bool) void {
+    var suffix_buf: [128]u8 = undefined;
+    const suffix = std.fmt.bufPrint(&suffix_buf, ": {s}\n", .{error_name}) catch unreachable;
+    platform.writeStderrPath(gpa, "zgrep: ", path, suffix, raw_output);
+}
+
+fn reportPathLineError(gpa: Allocator, path: []const u8, line_no: usize, message: []const u8, raw_output: bool) void {
+    var suffix_buf: [256]u8 = undefined;
+    const suffix = std.fmt.bufPrint(&suffix_buf, ":{d}: {s}\n", .{ line_no, message }) catch return;
+    platform.writeStderrPath(gpa, "zgrep: ", path, suffix, raw_output);
 }
 
 /// `binary_files=N binary_formats=pdf:1,nul:3` for `--stats`.
@@ -404,6 +418,9 @@ pub const Options = struct {
     byte_offset: bool = false,
     /// `--json`: structured JSONL output (schema zgrep/1) instead of text.
     json: bool = false,
+    /// Preserve path and match bytes verbatim in text output and diagnostics.
+    /// The safe default visibly escapes terminal controls.
+    raw_output: bool = false,
     /// `--cache`: analyse and clean the Zig build caches.
     cache: bool = false,
     /// `--cache` itself was typed (not implied by --dry-run / --force).
@@ -1150,6 +1167,8 @@ pub fn parseArgs(allocator: Allocator, args: []const [:0]const u8, opts: *Option
             } else if (std.mem.startsWith(u8, body, "json=")) {
                 opts.fail = .{ .what = "--json takes full or compact", .arg = a };
                 return error.Usage;
+            } else if (std.mem.eql(u8, body, "raw-output")) {
+                opts.raw_output = true;
             } else if (std.mem.eql(u8, body, "null")) {
                 opts.null_filename = true;
             } else if (std.mem.startsWith(u8, body, "replace=")) {
@@ -2085,13 +2104,13 @@ fn runBatch(
         try readAllStdin(io, arena)
     else
         std.Io.Dir.cwd().readFileAlloc(io, queries_path, arena, .limited(64 << 20)) catch |e| {
-            std.debug.print("zgrep: {s}: {s}\n", .{ queries_path, @errorName(e) });
+            reportPathError(arena, queries_path, @errorName(e), gopts.raw_output);
             return 2;
         };
     var perr: batch.ParseError = undefined;
     const queries = batch.parseQueries(arena, text, &perr) catch |e| switch (e) {
         error.Invalid => {
-            std.debug.print("zgrep: {s}:{d}: {s}\n", .{ queries_path, perr.line_no, perr.what });
+            reportPathLineError(arena, queries_path, perr.line_no, perr.what, gopts.raw_output);
             return 2;
         },
         error.OutOfMemory => return e,
@@ -2368,7 +2387,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
         for (opts.pattern_files[0..opts.pattern_files_count]) |pf| {
             readPatternFile(arena, init.io, pf, &pattern_list) catch |err| {
                 if (!opts.no_messages) {
-                    std.debug.print("zgrep: {s}: {s}\n", .{ pf, @errorName(err) });
+                    reportPathError(gpa, pf, @errorName(err), opts.raw_output);
                 }
                 return 2;
             };
@@ -2503,6 +2522,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             .stop_on_nonmatch = opts.stop_on_nonmatch,
             .encoding = scan.parseEncoding(opts.encoding) orelse .auto,
             .json = opts.json,
+            .raw_output = opts.raw_output,
             .provenance = opts.provenance,
             .binary_report = binaryReport(opts.binary_files),
         };
@@ -2530,7 +2550,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
         // copy printed `-c` as text under --json and nothing for
         // --count-matches.
         const stdin_rows_end = out.items.len;
-        if (scan.emitOncePerFile(&out, gpa, path_label, show_p, opts.mode, .{ .matched = br.matched, .lines = br.lines, .matches = br.matches }, opts.null_filename, opts.json)) |_| return 2;
+        if (scan.emitOncePerFileConfigured(&out, gpa, path_label, show_p, opts.mode, .{ .matched = br.matched, .lines = br.lines, .matches = br.matches }, opts.null_filename, opts.json, opts.raw_output)) |_| return 2;
 
         // Same rule as files (scan.finishFile): compact needs the header only in
         // front of line rows; -c/-l rows carry their own path.
@@ -2557,7 +2577,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     var all_files = true;
     for (operands) |op| {
         const info = vfs.statFile(init.io, op, .{}) catch |err| {
-            if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, @errorName(err) });
+            if (!opts.no_messages) reportPathError(gpa, op, @errorName(err), opts.raw_output);
             had_error = true;
             continue;
         };
@@ -2645,6 +2665,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             .stop_on_nonmatch = opts.stop_on_nonmatch,
             .encoding = scan.parseEncoding(opts.encoding) orelse .auto,
             .json = opts.json,
+            .raw_output = opts.raw_output,
             .provenance = opts.provenance,
             .binary_report = binaryReport(opts.binary_files),
         };
@@ -2743,18 +2764,18 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     var files: std.ArrayList([:0]const u8) = .empty;
     for (valid_operands.items) |op| {
         const info = vfs.statFile(init.io, op, .{}) catch |err| {
-            if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, @errorName(err) });
+            if (!opts.no_messages) reportPathError(gpa, op, @errorName(err), opts.raw_output);
             had_error = true;
             continue;
         };
         if (info.kind == .directory) {
             walk.walk(init.io, arena, &.{op}, &files, &filter_engine, opts.nav_plan, opts.max_depth, opts.max_filesize) catch |err| {
-                if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, walkErrName(err) });
+                if (!opts.no_messages) reportPathError(gpa, op, walkErrName(err), opts.raw_output);
                 had_error = true;
             };
         } else if (info.kind == .file) {
             files.append(arena, op) catch {
-                if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, eName(.NOMEM) });
+                if (!opts.no_messages) reportPathError(gpa, op, eName(.NOMEM), opts.raw_output);
                 had_error = true;
             };
         }
@@ -2825,6 +2846,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             .stop_on_nonmatch = opts.stop_on_nonmatch,
             .encoding = scan.parseEncoding(opts.encoding) orelse .auto,
             .json = opts.json,
+            .raw_output = opts.raw_output,
             .provenance = opts.provenance,
             .binary_report = binaryReport(opts.binary_files),
         },
@@ -2947,7 +2969,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     var stats_matched_lines: usize = 0;
     for (slots, 0..) |*s, i| {
         if (s.err) |e| {
-            std.debug.print("zgrep: {s}: {s}\n", .{ ctx.files[i], eName(e) });
+            reportPathError(gpa, ctx.files[i], eName(e), opts.raw_output);
             stats_err += 1;
         } else if (s.done) {
             stats_files += 1;
@@ -3594,6 +3616,7 @@ test "parseArgs: la numeracion arranca APAGADA (0.4.0) y -n la enciende" {
     // salvo que se pida. La premisa del corpus ("rg numera por defecto") era
     // falsa en el caso que importa (ver evidence/agent-native/contract.md).
     try std.testing.expect(!o.show_line_no);
+    try std.testing.expect(!o.raw_output);
     // -n y --line-number la encienden
     {
         var o2: Options = .{};
@@ -3624,6 +3647,14 @@ test "parseArgs: la numeracion arranca APAGADA (0.4.0) y -n la enciende" {
         _ = try parseArgs(alloc, &a5, &o5);
         try std.testing.expect(!o5.show_line_no);
         try std.testing.expect(o5.json);
+    }
+    // Terminal controls are escaped by default; byte-preserving output is an
+    // explicit compatibility choice.
+    {
+        var o6: Options = .{};
+        const a6 = [_][:0]const u8{ "zgrep", "--raw-output", "pat", "f.txt" };
+        _ = try parseArgs(alloc, &a6, &o6);
+        try std.testing.expect(o6.raw_output);
     }
 }
 
