@@ -1,4 +1,4 @@
-//! File scanning: open → size → mmap (read fallback) → binary probe →
+//! File scanning: open → size → bounded read → binary probe →
 //! match → `path:line:text` emission.
 //!
 //! Line tracking is incremental and never rescans the buffer: `line_start` and
@@ -176,10 +176,6 @@ pub fn decodeUtf16ToUtf8(gpa: Allocator, raw: []const u8, is_le: bool) Allocator
     }
     return out.toOwnedSlice(gpa);
 }
-
-/// mmap below this size is rarely a win over a plain read; the read path
-/// exists mainly as a fallback for mappings the kernel refuses.
-pub const mmap_threshold = 256 * 1024;
 
 pub const FileScan = struct {
     matched: bool = false,
@@ -1105,8 +1101,6 @@ pub fn scanBuffer(
     return res;
 }
 
-const map_failed: usize = @bitCast(@as(isize, -1));
-
 /// Scans a single file. Never returns `error`; failures are reported through
 /// `FileScan.err` so one unreadable file cannot abort a whole run.
 ///
@@ -1191,19 +1185,9 @@ fn scanFilePortable(
         }
     }
 
-    if (size >= mmap_threshold) {
-        if (std.Io.File.MemoryMap.create(io, file, .{
-            .len = size,
-            .protection = .{ .read = true, .write = false },
-        })) |map_value| {
-            var map = map_value;
-            defer map.destroy(io);
-            processBuffer(gpa, searcher, map.memory, path, show_path, mode, binary, config, out, &res);
-            if (finishFile(out, gpa, path, show_path, mode, res, config, prov_start, map.memory, provSourceOf(map.memory, config), mtime_from)) |err| res.err = err;
-            return res;
-        } else |_| {}
-    }
-
+    // Keep the searched bytes in owned storage. A concurrent truncation can
+    // make this positional read short, but cannot invalidate bytes after the
+    // read and raise a process-wide mapping fault while they are searched.
     const data = gpa.alloc(u8, size) catch {
         res.err = .NOMEM;
         return res;
@@ -1343,7 +1327,7 @@ fn scanFileLinux(
             if (finishFile(out, gpa, path, show_path, mode, res, config, prov_start, data, if (utf16_bom != null) .file_utf16 else .file, .{ .fd = fd })) |e| res.err = e;
             return res;
         }
-        // File >= sbuf.len: rewind to 0 for mmap/read fallback.
+        // File >= sbuf.len: rewind to 0 for the owned-read fallback.
         _ = linux.lseek(fd, 0, linux.SEEK.SET);
     }
 
@@ -1360,49 +1344,17 @@ fn scanFileLinux(
         return res;
     }
 
-    // --- obtain a readable view of the whole file -------------------------
-    var data: []const u8 = &.{};
-    var mapped = false;
-    var owned: ?[]u8 = null;
-
-    if (size < mmap_threshold) {
-        // Small file: one bounded read beats mmap's page-fault setup.
-        const buf = gpa.alloc(u8, size) catch {
-            res.err = .NOMEM;
-            return res;
-        };
-        owned = buf;
-        if (readFully(fd, buf)) |e| {
-            gpa.free(buf);
-            res.err = e;
-            return res;
-        }
-        data = buf;
-    } else {
-        const mrc = linux.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
-        if (mrc != map_failed) {
-            data = @as([*]align(1) const u8, @ptrFromInt(mrc))[0..size];
-            mapped = true;
-        } else {
-            const buf = gpa.alloc(u8, size) catch {
-                res.err = .NOMEM;
-                return res;
-            };
-            owned = buf;
-            if (readFully(fd, buf)) |e| {
-                gpa.free(buf);
-                res.err = e;
-                return res;
-            }
-            data = buf;
-        }
-    }
-    defer {
-        if (mapped) {
-            _ = linux.munmap(@ptrCast(data.ptr), data.len);
-        } else if (owned) |b| {
-            gpa.free(b);
-        }
+    // Copy the size snapshot into owned storage before searching it. If a
+    // writer truncates the file, readFully reports the short read as .IO;
+    // once complete, later file changes cannot invalidate this slice.
+    const data = gpa.alloc(u8, size) catch {
+        res.err = .NOMEM;
+        return res;
+    };
+    defer gpa.free(data);
+    if (readFully(fd, data)) |e| {
+        res.err = e;
+        return res;
     }
 
     // --- search (binary rule in searchBytes) ------------------------------
@@ -1627,6 +1579,23 @@ fn readFully(fd: i32, buf: []u8) ?linux.E {
 // ---------------------------------------------------------------------------
 // Tests: known ground truth for line tracking and emission format.
 // ---------------------------------------------------------------------------
+
+test "readFully: EOF before the snapshot length is an IO error" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "short.txt", .data = "abc" });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, ".zig-cache/tmp/{s}/short.txt", .{tmp.sub_path[0..]});
+    const rc = linux.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true }, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
+    defer _ = linux.close(fd);
+
+    var buf: [4]u8 = undefined;
+    try std.testing.expectEqual(@as(?linux.E, .IO), readFully(fd, &buf));
+}
 
 fn runWithConfig(
     data: []const u8,
@@ -1860,6 +1829,34 @@ test "scanFile: files-without-match (-L)" {
     const res = scanFile(std.testing.io, gpa, &searcher, "src/root.zig", false, .files_without_match, false, .{ .show_line_no = true,}, &out, null, null);
     try std.testing.expect(!res.matched);
     try std.testing.expectEqualStrings("src/root.zig\n", out.items);
+}
+
+test "scanFile: large files remain searchable through owned reads" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const body = try gpa.alloc(u8, 256 * 1024 + 32);
+    defer gpa.free(body);
+    @memset(body, 'a');
+    const marker = "needle";
+    @memcpy(body[body.len - marker.len - 1 .. body.len - 1], marker);
+    body[body.len - 1] = '\n';
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "large.txt", .data = body });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, ".zig-cache/tmp/{s}/large.txt", .{tmp.sub_path[0..]});
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const searcher = Searcher.init(marker, .auto);
+    const res = scanFile(std.testing.io, gpa, &searcher, path, false, .count, false, .{}, &out, null, null);
+
+    try std.testing.expect(res.err == null);
+    try std.testing.expect(res.matched);
+    try std.testing.expectEqual(@as(usize, 1), res.lines);
+    try std.testing.expectEqual(body.len, res.bytes);
+    try std.testing.expectEqualStrings("1\n", out.items);
 }
 
 test "scanFile: en auto la sonda es la primera lectura y sus bytes se escanean" {
