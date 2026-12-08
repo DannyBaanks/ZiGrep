@@ -500,6 +500,13 @@ const Ctx = struct {
 
 const default_scratch_bytes = 256 * 1024; // 256 KB covers ~99.5% of files
 
+// A preprocessor runs on lower-trust file content, so neither its lifetime nor
+// the bytes retained for scanning may be unbounded. These limits apply per
+// invocation; failures keep the existing --pre behaviour of skipping the file.
+const pre_max_output_bytes: usize = 64 * 1024 * 1024;
+const pre_timeout_ns: u64 = 30 * 1_000_000_000;
+const pre_watchdog_poll_ns: u64 = 10 * 1_000_000;
+
 fn scanOne(ctx: *Ctx, idx: usize, scratch: ?[]u8) void {
     const slot = &ctx.slots[idx];
 
@@ -817,27 +824,82 @@ fn loadExcludeFrom(io: std.Io, arena: Allocator, filter_engine: *filter.FilterEn
 
 /// Runs the `--pre` command for `path` and returns its stdout, or null when
 /// the command failed (the file is then skipped, like rg).
+fn preOutputFits(current: usize, incoming: usize) bool {
+    return current <= pre_max_output_bytes and incoming <= pre_max_output_bytes - current;
+}
+
+fn preWatchdog(
+    io: std.Io,
+    child: *std.process.Child,
+    finished: *std.atomic.Value(bool),
+    timed_out: *std.atomic.Value(bool),
+) void {
+    var elapsed: u64 = 0;
+    while (elapsed < pre_timeout_ns) : (elapsed += pre_watchdog_poll_ns) {
+        if (finished.load(.acquire)) return;
+        std.Io.sleep(io, .fromNanoseconds(pre_watchdog_poll_ns), .awake) catch break;
+    }
+    if (finished.load(.acquire)) return;
+    timed_out.store(true, .release);
+    _ = child.kill(io) catch {};
+}
+
 fn runPre(gpa: Allocator, io: std.Io, allocator: Allocator, template: []const u8, path: []const u8) ?[]const u8 {
     const argv = expandExecArgv(allocator, template, path);
     var child = std.process.spawn(io, .{
         .argv = argv.slice(),
         .stdin = .ignore,
         .stdout = .pipe,
-        .stderr = .pipe,
+        // Diagnostics are intentionally not surfaced by --pre. Sending them
+        // to the null sink preserves that contract without a pipe the child
+        // can fill while the parent is draining stdout.
+        .stderr = .ignore,
     }) catch return null;
-    // Read the pipe to EOF: `std.process` needs us to drain it before wait.
+
+    var finished: std.atomic.Value(bool) = .init(false);
+    var timed_out: std.atomic.Value(bool) = .init(false);
+    const watchdog = std.Thread.spawn(.{}, preWatchdog, .{ io, &child, &finished, &timed_out }) catch {
+        _ = child.kill(io) catch {};
+        _ = child.wait(io) catch {};
+        return null;
+    };
+
+    // Read stdout to EOF, but never retain more than the per-process budget.
+    // On every incomplete read path, terminate the child before waiting.
     var out: std.ArrayList(u8) = .empty;
     var chunk: [64 * 1024]u8 = undefined;
     const so = child.stdout.?;
+    var capture_failed = false;
     while (true) {
-        const n = so.readStreaming(io, &.{chunk[0..]}) catch break;
+        const n = so.readStreaming(io, &.{chunk[0..]}) catch {
+            capture_failed = true;
+            _ = child.kill(io) catch {};
+            break;
+        };
         if (n == 0) break;
-        out.appendSlice(gpa, chunk[0..n]) catch break;
+        if (!preOutputFits(out.items.len, n)) {
+            capture_failed = true;
+            _ = child.kill(io) catch {};
+            break;
+        }
+        out.appendSlice(gpa, chunk[0..n]) catch {
+            capture_failed = true;
+            _ = child.kill(io) catch {};
+            break;
+        };
     }
     _ = child.wait(io) catch {
+        finished.store(true, .release);
+        watchdog.join();
         out.deinit(gpa);
         return null;
     };
+    finished.store(true, .release);
+    watchdog.join();
+    if (capture_failed or timed_out.load(.acquire)) {
+        out.deinit(gpa);
+        return null;
+    }
     return out.items;
 }
 
@@ -3930,6 +3992,16 @@ test "preApplies: without --pre-glob every file goes through --pre" {
     try std.testing.expect(preApplies("*.txt", "a.txt"));
     try std.testing.expect(!preApplies("*.md", "a.txt"));
     try std.testing.expect(!preApplies("*.md", "dir/a.txt"));
+}
+
+test "preprocessor output budget accepts bounded data and rejects overflow" {
+    // Ordinary output, including an exact-budget result, remains searchable.
+    try std.testing.expect(preOutputFits(0, 1));
+    try std.testing.expect(preOutputFits(pre_max_output_bytes - 1, 1));
+    // A further byte, or an already-invalid retained length, is rejected
+    // before ArrayList growth can exceed the fixed memory budget.
+    try std.testing.expect(!preOutputFits(pre_max_output_bytes, 1));
+    try std.testing.expect(!preOutputFits(pre_max_output_bytes + 1, 0));
 }
 
 test "parseArgs: -q wins over -c / -l / -L in any order" {
