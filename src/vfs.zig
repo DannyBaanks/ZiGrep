@@ -68,18 +68,19 @@ pub const DirStream = struct {
         portable: PortableState,
     },
 
-    pub fn open(io: std.Io, path: [:0]const u8) Error!DirStream {
-        if (builtin.os.tag == .linux) {
-            const linux = std.os.linux;
-            const rc = linux.openat(linux.AT.FDCWD, path, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
-            if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
-            const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
-            return .{ .io = io, .state = .{ .linux = .{ .fd = fd } } };
-        }
+    fn openLinuxAt(io: std.Io, dir_fd: i32, path: [:0]const u8, no_follow: bool) Error!DirStream {
+        const linux = std.os.linux;
+        const rc = linux.openat(dir_fd, path, .{
+            .DIRECTORY = true,
+            .CLOEXEC = true,
+            .NOFOLLOW = no_follow,
+        }, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
+        const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
+        return .{ .io = io, .state = .{ .linux = .{ .fd = fd } } };
+    }
 
-        var root_buffer: [5:0]u8 = undefined;
-        const open_path = normalizedDriveRoot(path, &root_buffer) orelse path;
-        const dir = std.Io.Dir.cwd().openDir(io, open_path, .{ .iterate = true }) catch return error.OpenFailed;
+    fn fromPortable(io: std.Io, dir: std.Io.Dir) DirStream {
         return .{
             .io = io,
             .state = .{ .portable = .{
@@ -87,6 +88,63 @@ pub const DirStream = struct {
                 .iterator = std.Io.Dir.iterateAssumeFirstIteration(dir),
             } },
         };
+    }
+
+    pub fn open(io: std.Io, path: [:0]const u8) Error!DirStream {
+        if (builtin.os.tag == .linux) {
+            return openLinuxAt(io, std.os.linux.AT.FDCWD, path, false);
+        }
+
+        var root_buffer: [5:0]u8 = undefined;
+        const open_path = normalizedDriveRoot(path, &root_buffer) orelse path;
+        const dir = std.Io.Dir.cwd().openDir(io, open_path, .{ .iterate = true }) catch return error.OpenFailed;
+        return fromPortable(io, dir);
+    }
+
+    /// Opens a child directory relative to this already-open directory and
+    /// refuses a symbolic link or reparse point in the final component.
+    pub fn openChildNoFollow(self: *const DirStream, name: [:0]const u8) Error!DirStream {
+        switch (self.state) {
+            .linux => |state| return openLinuxAt(self.io, state.fd, name, true),
+            .portable => |state| {
+                const dir = state.dir.openDir(self.io, name, .{
+                    .iterate = true,
+                    .no_follow = true,
+                }) catch return error.OpenFailed;
+                return fromPortable(self.io, dir);
+            },
+        }
+    }
+
+    /// Removes a non-directory entry relative to this directory. `unlinkat`
+    /// and the native equivalent remove a symlink itself rather than following
+    /// it, so this operation cannot be redirected outside the open directory.
+    pub fn deleteFile(self: *const DirStream, name: [:0]const u8) bool {
+        switch (self.state) {
+            .linux => |state| {
+                const linux = std.os.linux;
+                return linux.errno(linux.unlinkat(state.fd, name, 0)) == .SUCCESS;
+            },
+            .portable => |state| {
+                state.dir.deleteFile(self.io, name) catch return false;
+                return true;
+            },
+        }
+    }
+
+    /// Removes an empty child directory relative to this directory without
+    /// resolving a replacement symlink as a directory.
+    pub fn deleteDir(self: *const DirStream, name: [:0]const u8) bool {
+        switch (self.state) {
+            .linux => |state| {
+                const linux = std.os.linux;
+                return linux.errno(linux.unlinkat(state.fd, name, linux.AT.REMOVEDIR)) == .SUCCESS;
+            },
+            .portable => |state| {
+                state.dir.deleteDir(self.io, name) catch return false;
+                return true;
+            },
+        }
     }
 
     pub fn close(self: *DirStream) void {

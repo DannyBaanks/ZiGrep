@@ -59,7 +59,14 @@ const Kind = enum {
 };
 
 const Target = struct {
-    path: []const u8,
+    path: [:0]const u8,
+    /// The directory selected during discovery, kept open through approval so
+    /// deletion never has to resolve the reviewed pathname again.
+    dir: ?vfs.DirStream,
+    /// The stable parent used to remove the cache directory itself without an
+    /// absolute-path lookup after approval.
+    parent: vfs.DirStream,
+    name: [:0]const u8,
     kind: Kind,
     size: u64,
     /// Set when something in a well-known bin dir symlinks into this path.
@@ -68,6 +75,12 @@ const Target = struct {
     /// file inside): deleting it would break the build, so it needs --force.
     active: bool = false,
     err: bool = false,
+
+    fn deinit(self: *Target, gpa: Allocator) void {
+        if (self.dir) |*dir| dir.close();
+        self.parent.close();
+        gpa.free(self.path);
+    }
 };
 
 /// Directories whose symlinks are checked when deciding whether a `zig-out`
@@ -277,11 +290,37 @@ fn collectSelf(io: std.Io, gpa: Allocator, home: []const u8, root: [:0]const u8,
 }
 
 fn add(list: *std.ArrayList(Target), path: [:0]const u8, kind: Kind, io: std.Io, gpa: Allocator, home: []const u8) !void {
-    const target_path = gpa.dupe(u8, path) catch return error.OutOfMemory;
+    var path_end = path.len;
+    while (path_end > 1 and (path[path_end - 1] == '/' or
+        (builtin.os.tag == .windows and path[path_end - 1] == '\\'))) : (path_end -= 1)
+    {}
+    const target_path = gpa.dupeZ(u8, path[0..path_end]) catch return error.OutOfMemory;
+    errdefer gpa.free(target_path);
+
+    const parent_path = std.fs.path.dirname(target_path) orelse ".";
+    const parent_z = gpa.dupeZ(u8, parent_path) catch return error.OutOfMemory;
+    defer gpa.free(parent_z);
+    var parent = try vfs.DirStream.open(io, parent_z);
+    errdefer parent.close();
+
+    const name_slice = std.fs.path.basename(target_path);
+    const name = z(name_slice);
+    var dir = try parent.openChildNoFollow(name);
+    errdefer dir.close();
+
     const size = dirSize(io, path);
     const protected = if (kind == .out_dir) hasInstallLink(io, gpa, home, target_path) else false;
     const active = hasLockFile(io, target_path) or procsHomeActive(io, gpa, target_path, kind);
-    try list.append(gpa, .{ .path = target_path, .kind = kind, .size = size, .protected = protected, .active = active });
+    try list.append(gpa, .{
+        .path = target_path,
+        .dir = dir,
+        .parent = parent,
+        .name = name,
+        .kind = kind,
+        .size = size,
+        .protected = protected,
+        .active = active,
+    });
 }
 
 /// `du`-style: 1.5G, 367M, 79K, 512. One decimal below 10.
@@ -299,38 +338,64 @@ pub fn humanSize(out: []u8, bytes: u64) []const u8 {
     return std.fmt.bufPrint(out, "{d}B", .{bytes}) catch "?";
 }
 
-/// Deletes a whole tree, files first. Returns bytes freed (from the size we
-/// already measured) or an error count.
-fn deleteTree(io: std.Io, gpa: Allocator, path: []const u8) usize {
-    var removed: usize = 0;
-    var stream = vfs.DirStream.open(io, z(path)) catch return 0;
-    defer stream.close();
-    var names: std.ArrayList([:0]const u8) = .empty;
-    defer names.deinit(gpa);
+const DeleteResult = struct {
+    removed: usize = 0,
+    failed: bool = false,
+};
+
+/// Deletes a tree descriptor-relatively from a no-follow handle. Every child
+/// directory is opened relative to its retained parent, so a symlink swapped
+/// in after enumeration is rejected instead of traversed.
+fn deleteTree(gpa: Allocator, stream: *vfs.DirStream) DeleteResult {
+    var result = DeleteResult{};
     while (true) {
-        const entry = stream.next() catch break;
+        const entry = stream.next() catch {
+            result.failed = true;
+            break;
+        };
         const e = entry orelse break;
         if (std.mem.eql(u8, e.name, ".") or std.mem.eql(u8, e.name, "..")) continue;
-        const child = vfs.joinPathSentinel(gpa, path, e.name) catch continue;
-        defer gpa.free(child);
-        switch (e.kind) {
-            .directory => {
-                removed += deleteTree(io, gpa, child);
-                names.append(gpa, child) catch {};
-            },
-            .file => {
-                std.Io.Dir.deleteFileAbsolute(io, child) catch {};
-                removed += 1;
-            },
-            else => {},
+        {
+            const name = gpa.dupeZ(u8, e.name) catch {
+                result.failed = true;
+                continue;
+            };
+            defer gpa.free(name);
+            switch (e.kind) {
+                .directory => {
+                    var child = stream.openChildNoFollow(name) catch {
+                        result.failed = true;
+                        continue;
+                    };
+                    const child_result = deleteTree(gpa, &child);
+                    child.close();
+                    result.removed += child_result.removed;
+                    result.failed = result.failed or child_result.failed;
+                    if (!stream.deleteDir(name)) result.failed = true;
+                },
+                .file => {
+                    if (stream.deleteFile(name)) {
+                        result.removed += 1;
+                    } else {
+                        result.failed = true;
+                    }
+                },
+                else => {},
+            }
         }
     }
-    // el directorio ya está vacío de ficheros: quitar los subdirectorios
-    for (names.items) |sd| {
-        std.Io.Dir.deleteDirAbsolute(io, sd) catch {};
-    }
-    std.Io.Dir.deleteDirAbsolute(io, path) catch {};
-    return removed;
+    return result;
+}
+
+fn deleteTarget(gpa: Allocator, target: *Target) DeleteResult {
+    // parseSelection intentionally preserves the user's list, including a
+    // repeated index. Once this target was deleted, a repeat is a no-op.
+    if (target.dir == null) return .{};
+    var result = deleteTree(gpa, &target.dir.?);
+    target.dir.?.close();
+    target.dir = null;
+    if (!target.parent.deleteDir(target.name)) result.failed = true;
+    return result;
 }
 
 /// Lee UNA línea de stdin, byte a byte. `readStreaming` devuelve de golpe todo
@@ -466,7 +531,10 @@ test "parseSelection: sintaxis de marcado" {
 
 pub fn run(io: std.Io, gpa: Allocator, home: []const u8, opts: Options) u8 {
     var list: std.ArrayList(Target) = .empty;
-    defer list.deinit(gpa);
+    defer {
+        for (list.items) |*target| target.deinit(gpa);
+        list.deinit(gpa);
+    }
 
     for (opts.roots) |root| {
         collect(io, gpa, home, root, opts.depth + 1, opts, &list);
@@ -559,9 +627,9 @@ pub fn run(io: std.Io, gpa: Allocator, home: []const u8, opts: Options) u8 {
     var freed: u64 = 0;
     var failed: usize = 0;
     for (selection) |idx| {
-        const t = list.items[idx];
-        const n = deleteTree(io, gpa, t.path);
-        if (n == 0 and vfs.stat(io, t.path, false) != null) {
+        const t = &list.items[idx];
+        const result = deleteTarget(gpa, t);
+        if (result.failed) {
             failed += 1;
             W.f(io, "  NO se pudo borrar: {s}\n", .{t.path});
         } else {
