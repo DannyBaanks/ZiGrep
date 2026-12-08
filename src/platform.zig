@@ -79,7 +79,7 @@ pub fn appendTerminalText(
             continue;
         }
 
-        if (byte < 0x20 or byte == 0x7f) {
+        if ((byte < 0x20 and byte != '\t') or byte == 0x7f) {
             if (i > copy_from) try out.appendSlice(gpa, bytes[copy_from..i]);
             try appendByteEscape(out, gpa, byte);
             i += 1;
@@ -178,12 +178,20 @@ pub fn writeStdoutRaw(io: std.Io, bytes: []const u8) bool {
     return true;
 }
 
-test "terminal text escapes controls and preserves printable UTF-8" {
+pub fn stdoutIsTty(io: std.Io) bool {
+    return std.Io.File.stdout().isTty(io) catch false;
+}
+
+pub fn stderrIsTty(io: std.Io) bool {
+    return std.Io.File.stderr().isTty(io) catch false;
+}
+
+test "terminal text escapes controls and preserves printable UTF-8 and tabs" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
 
-    try appendTerminalText(&out, std.testing.allocator, "ok\x1b]52;payload\x07\r\x08 ñ€\x80\xc2\x85", false);
-    try std.testing.expectEqualStrings("ok\\x1b]52;payload\\x07\\x0d\\x08 ñ€\\x80\\u0085", out.items);
+    try appendTerminalText(&out, std.testing.allocator, "ok\t\x1b]52;payload\x07\r\x08 ñ€\x80\xc2\x85", false);
+    try std.testing.expectEqualStrings("ok\t\\x1b]52;payload\\x07\\x0d\\x08 ñ€\\x80\\u0085", out.items);
 }
 
 test "raw terminal text preserves every byte" {

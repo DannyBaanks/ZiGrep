@@ -100,9 +100,9 @@ pub const ScanConfig = struct {
     multiline: bool = false,
     /// `--json`: structured output (JSONL, schema zgrep/1) instead of text.
     json: bool = false,
-    /// `--raw-output`: preserve path and match bytes in text output. The
-    /// default renders terminal controls as visible escapes.
-    raw_output: bool = false,
+    /// `--raw-output` or non-TTY stdout: preserve path and match bytes verbatim.
+    /// Set to `false` by the CLI when writing text directly to an interactive TTY.
+    raw_output: bool = true,
     /// `--stop-on-nonmatch`: stop once a non-matching line follows a match.
     stop_on_nonmatch: bool = false,
     /// `--encoding`: how bytes become the haystack.
@@ -1760,14 +1760,14 @@ test "scanBuffer --json: sin --json la salida de texto no cambia" {
     try std.testing.expect(std.mem.indexOf(u8, a.items, "\"schema\"") == null);
 }
 
-test "text output escapes path and content controls by default" {
+test "text output escapes path and content controls when TTY escaping is active" {
     heading_mode = false;
     out_sep = '\n';
     const got = try runWithConfig(
         "HIT\x1b]52;payload\x07\r\x08 ñ€\xc2\x85\n",
         "HIT",
         .lines,
-        .{},
+        .{ .raw_output = false },
         "bad\x1b[2J\r.txt",
         true,
     );
@@ -1778,14 +1778,14 @@ test "text output escapes path and content controls by default" {
     );
 }
 
-test "color output escapes data but preserves trusted ANSI" {
+test "color output escapes data on TTY but preserves trusted ANSI" {
     heading_mode = false;
     out_sep = '\n';
     const got = try runWithConfig(
         "HIT\x1b[2J\n",
         "HIT",
         .lines,
-        .{ .color = true },
+        .{ .color = true, .raw_output = false },
         "f.txt",
         false,
     );
@@ -1793,14 +1793,14 @@ test "color output escapes data but preserves trusted ANSI" {
     try std.testing.expectEqualStrings("\x1b[01;31mHIT\x1b[0m\\x1b[2J\n", got);
 }
 
-test "raw output explicitly preserves path and content bytes" {
+test "raw output preserves path and content bytes verbatim (default for pipes)" {
     heading_mode = false;
     out_sep = '\n';
     const got = try runWithConfig(
         "HIT\x1b[2J\r\n",
         "HIT",
         .lines,
-        .{ .raw_output = true },
+        .{},
         "bad\x1b]0;title\x07.txt",
         true,
     );
@@ -1808,12 +1808,12 @@ test "raw output explicitly preserves path and content bytes" {
     try std.testing.expectEqualStrings("bad\x1b]0;title\x07.txt:HIT\x1b[2J\r\n", got);
 }
 
-test "heading and file-list paths use terminal escaping" {
+test "heading and file-list paths use terminal escaping on TTY" {
     out_sep = '\n';
     heading_mode = true;
     defer heading_mode = false;
 
-    const got = try runWithConfig("HIT\n", "HIT", .lines, .{ .heading = true }, "bad\x1b[2J.txt", true);
+    const got = try runWithConfig("HIT\n", "HIT", .lines, .{ .heading = true, .raw_output = false }, "bad\x1b[2J.txt", true);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings("bad\\x1b[2J.txt\nHIT\n", got);
 
