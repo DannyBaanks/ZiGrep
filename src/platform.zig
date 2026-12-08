@@ -3,11 +3,93 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const Allocator = std.mem.Allocator;
 
 /// Maximum path length used by the zero-allocation stack path buffers.
 /// Windows accepts longer paths; the callers fall back to the heap when
 /// the stack buffer does not fit.
 pub const path_max: usize = 4096;
+
+const hex = "0123456789abcdef";
+
+fn appendByteEscape(out: *std.ArrayList(u8), gpa: Allocator, byte: u8) Allocator.Error!void {
+    try out.appendSlice(gpa, &.{ '\\', 'x', hex[byte >> 4], hex[byte & 0x0f] });
+}
+
+fn appendUnicodeControlEscape(out: *std.ArrayList(u8), gpa: Allocator, codepoint: u8) Allocator.Error!void {
+    try out.appendSlice(gpa, &.{ '\\', 'u', '0', '0', hex[codepoint >> 4], hex[codepoint & 0x0f] });
+}
+
+fn validUtf8SequenceLen(bytes: []const u8) usize {
+    const len: usize = if (bytes[0] >= 0xc2 and bytes[0] <= 0xdf)
+        2
+    else if (bytes[0] >= 0xe0 and bytes[0] <= 0xef)
+        3
+    else if (bytes[0] >= 0xf0 and bytes[0] <= 0xf4)
+        4
+    else
+        return 0;
+    if (bytes.len < len or !std.unicode.utf8ValidateSlice(bytes[0..len])) return 0;
+    return len;
+}
+
+/// Appends lower-trust terminal text without allowing it to issue terminal
+/// commands or forge records. Printable ASCII and valid non-control UTF-8 stay
+/// byte-for-byte intact. C0, DEL, C1, and malformed raw C1 bytes become visible
+/// ASCII escapes. `raw_output` is the explicit byte-preserving opt-in.
+pub fn appendTerminalText(
+    out: *std.ArrayList(u8),
+    gpa: Allocator,
+    bytes: []const u8,
+    raw_output: bool,
+) Allocator.Error!void {
+    if (raw_output) {
+        try out.appendSlice(gpa, bytes);
+        return;
+    }
+
+    var i: usize = 0;
+    var copy_from: usize = 0;
+    while (i < bytes.len) {
+        const byte = bytes[i];
+        if (byte >= 0x80) {
+            const len = validUtf8SequenceLen(bytes[i..]);
+            if (len > 0) {
+                // U+0080..U+009F are the C1 controls in valid UTF-8. Preserve
+                // every other valid sequence, including continuation bytes
+                // in this numeric range, as one indivisible codepoint.
+                if (len == 2 and byte == 0xc2 and bytes[i + 1] <= 0x9f) {
+                    if (i > copy_from) try out.appendSlice(gpa, bytes[copy_from..i]);
+                    try appendUnicodeControlEscape(out, gpa, bytes[i + 1]);
+                    i += len;
+                    copy_from = i;
+                    continue;
+                }
+                i += len;
+                continue;
+            }
+            if (byte <= 0x9f) {
+                if (i > copy_from) try out.appendSlice(gpa, bytes[copy_from..i]);
+                try appendByteEscape(out, gpa, byte);
+                i += 1;
+                copy_from = i;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if (byte < 0x20 or byte == 0x7f) {
+            if (i > copy_from) try out.appendSlice(gpa, bytes[copy_from..i]);
+            try appendByteEscape(out, gpa, byte);
+            i += 1;
+            copy_from = i;
+            continue;
+        }
+        i += 1;
+    }
+    if (copy_from < bytes.len) try out.appendSlice(gpa, bytes[copy_from..]);
+}
 
 pub fn nowNs(io: std.Io) u64 {
     if (builtin.os.tag == .linux) {
@@ -94,4 +176,21 @@ pub fn writeStdoutRaw(io: std.Io, bytes: []const u8) bool {
 
     std.Io.File.stdout().writeStreamingAll(io, bytes) catch return false;
     return true;
+}
+
+test "terminal text escapes controls and preserves printable UTF-8" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+
+    try appendTerminalText(&out, std.testing.allocator, "ok\x1b]52;payload\x07\r\x08 ñ€\x80\xc2\x85", false);
+    try std.testing.expectEqualStrings("ok\\x1b]52;payload\\x07\\x0d\\x08 ñ€\\x80\\u0085", out.items);
+}
+
+test "raw terminal text preserves every byte" {
+    const input = "line\x1b\r\x80\xc2\x85";
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+
+    try appendTerminalText(&out, std.testing.allocator, input, true);
+    try std.testing.expectEqualStrings(input, out.items);
 }

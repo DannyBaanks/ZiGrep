@@ -70,6 +70,8 @@ const usage =
     \\                    "always on", see GUIA §4l)
     \\      --no-line-number
     \\                    keep them off (accepted for compatibility)
+    \\      --raw-output  emit path and match bytes verbatim in text output;
+    \\                    unsafe for untrusted data (JSON remains escaped)
     \\      --json         structured output (JSONL, one event per output
     \\                    record): match, context, passthru, occurrence, file
     \\                    or count, with path, line, column, byte_start,
@@ -404,6 +406,9 @@ pub const Options = struct {
     byte_offset: bool = false,
     /// `--json`: structured JSONL output (schema zgrep/1) instead of text.
     json: bool = false,
+    /// `--raw-output`: byte-preserving text and path diagnostics. By default,
+    /// lower-trust terminal controls are rendered as visible escapes.
+    raw_output: bool = false,
     /// `--cache`: analyse and clean the Zig build caches.
     cache: bool = false,
     /// `--cache` itself was typed (not implied by --dry-run / --force).
@@ -639,6 +644,34 @@ fn eName(err: linux.E) []const u8 {
     return @tagName(err);
 }
 
+/// Writes a path-bearing diagnostic through the same terminal-neutralization
+/// boundary as text results. Error names are internal, printable constants.
+fn writePathError(gpa: Allocator, path: []const u8, detail: []const u8, raw_output: bool) void {
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(gpa);
+    line.appendSlice(gpa, "zgrep: ") catch {
+        platform.writeStderrLine("zgrep: path diagnostic omitted (out of memory)\n");
+        return;
+    };
+    platform.appendTerminalText(&line, gpa, path, raw_output) catch {
+        platform.writeStderrLine("zgrep: path diagnostic omitted (out of memory)\n");
+        return;
+    };
+    line.appendSlice(gpa, ": ") catch {
+        platform.writeStderrLine("zgrep: path diagnostic omitted (out of memory)\n");
+        return;
+    };
+    line.appendSlice(gpa, detail) catch {
+        platform.writeStderrLine("zgrep: path diagnostic omitted (out of memory)\n");
+        return;
+    };
+    line.append(gpa, '\n') catch {
+        platform.writeStderrLine("zgrep: path diagnostic omitted (out of memory)\n");
+        return;
+    };
+    platform.writeStderrLine(line.items);
+}
+
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
@@ -755,6 +788,7 @@ fn runExecAll(
     matched: []const bool,
     template: []const u8,
     no_messages: bool,
+    raw_output: bool,
 ) bool {
     var ok = true;
     for (files, 0..) |path, idx| {
@@ -765,7 +799,7 @@ fn runExecAll(
         // as empty inside the child.
         var argv_buf: [max_exec_args][]const u8 = undefined;
         const argv_opt = expandExecArgv(gpa, template, path) catch {
-            if (!no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ path, eName(.NOMEM) });
+            if (!no_messages) writePathError(gpa, path, eName(.NOMEM), raw_output);
             ok = false;
             continue;
         };
@@ -1178,6 +1212,8 @@ pub fn parseArgs(allocator: Allocator, args: []const [:0]const u8, opts: *Option
                 opts.no_line_number_explicit = true;
             } else if (std.mem.eql(u8, body, "line-number")) {
                 opts.show_line_no = true;
+            } else if (std.mem.eql(u8, body, "raw-output")) {
+                opts.raw_output = true;
             } else if (std.mem.eql(u8, body, "json") or std.mem.eql(u8, body, "json=full")) {
                 // Structured output. The text decoration flags (--color,
                 // --heading, --column, separadores) have no effect here: in
@@ -2133,13 +2169,15 @@ fn runBatch(
         try readAllStdin(io, arena)
     else
         std.Io.Dir.cwd().readFileAlloc(io, queries_path, arena, .limited(64 << 20)) catch |e| {
-            std.debug.print("zgrep: {s}: {s}\n", .{ queries_path, @errorName(e) });
+            writePathError(init.gpa, queries_path, @errorName(e), gopts.raw_output);
             return 2;
         };
     var perr: batch.ParseError = undefined;
     const queries = batch.parseQueries(arena, text, &perr) catch |e| switch (e) {
         error.Invalid => {
-            std.debug.print("zgrep: {s}:{d}: {s}\n", .{ queries_path, perr.line_no, perr.what });
+            var detail_buf: [256]u8 = undefined;
+            const detail = std.fmt.bufPrint(&detail_buf, "{d}: {s}", .{ perr.line_no, perr.what }) catch "invalid query";
+            writePathError(init.gpa, queries_path, detail, gopts.raw_output);
             return 2;
         },
         error.OutOfMemory => return e,
@@ -2416,7 +2454,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
         for (opts.pattern_files[0..opts.pattern_files_count]) |pf| {
             readPatternFile(arena, init.io, pf, &pattern_list) catch |err| {
                 if (!opts.no_messages) {
-                    std.debug.print("zgrep: {s}: {s}\n", .{ pf, @errorName(err) });
+                    writePathError(gpa, pf, @errorName(err), opts.raw_output);
                 }
                 return 2;
             };
@@ -2551,6 +2589,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             .stop_on_nonmatch = opts.stop_on_nonmatch,
             .encoding = scan.parseEncoding(opts.encoding) orelse .auto,
             .json = opts.json,
+            .raw_output = opts.raw_output,
             .provenance = opts.provenance,
             .binary_report = binaryReport(opts.binary_files),
         };
@@ -2578,7 +2617,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
         // copy printed `-c` as text under --json and nothing for
         // --count-matches.
         const stdin_rows_end = out.items.len;
-        if (scan.emitOncePerFile(&out, gpa, path_label, show_p, opts.mode, .{ .matched = br.matched, .lines = br.lines, .matches = br.matches }, opts.null_filename, opts.json)) |_| return 2;
+        if (scan.emitOncePerFile(&out, gpa, path_label, show_p, opts.mode, .{ .matched = br.matched, .lines = br.lines, .matches = br.matches }, opts.null_filename, opts.json, opts.raw_output)) |_| return 2;
 
         // Same rule as files (scan.finishFile): compact needs the header only in
         // front of line rows; -c/-l rows carry their own path.
@@ -2605,7 +2644,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     var all_files = true;
     for (operands) |op| {
         const info = vfs.statFile(init.io, op, .{}) catch |err| {
-            if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, @errorName(err) });
+            if (!opts.no_messages) writePathError(gpa, op, @errorName(err), opts.raw_output);
             had_error = true;
             continue;
         };
@@ -2693,6 +2732,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             .stop_on_nonmatch = opts.stop_on_nonmatch,
             .encoding = scan.parseEncoding(opts.encoding) orelse .auto,
             .json = opts.json,
+            .raw_output = opts.raw_output,
             .provenance = opts.provenance,
             .binary_report = binaryReport(opts.binary_files),
         };
@@ -2792,23 +2832,23 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     var open_policies: std.ArrayList(vfs.OpenPolicy) = .empty;
     for (valid_operands.items) |op| {
         const info = vfs.statFile(init.io, op, .{}) catch |err| {
-            if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, @errorName(err) });
+            if (!opts.no_messages) writePathError(gpa, op, @errorName(err), opts.raw_output);
             had_error = true;
             continue;
         };
         if (info.kind == .directory) {
             walk.walk(init.io, arena, &.{op}, &files, &open_policies, &filter_engine, opts.nav_plan, opts.max_depth, opts.max_filesize) catch |err| {
-                if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, walkErrName(err) });
+                if (!opts.no_messages) writePathError(gpa, op, walkErrName(err), opts.raw_output);
                 had_error = true;
             };
         } else if (info.kind == .file) {
             const metadata = vfs.stat(init.io, op, true) orelse {
-                if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, eName(.IO) });
+                if (!opts.no_messages) writePathError(gpa, op, eName(.IO), opts.raw_output);
                 had_error = true;
                 continue;
             };
             files.append(arena, op) catch {
-                if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, eName(.NOMEM) });
+                if (!opts.no_messages) writePathError(gpa, op, eName(.NOMEM), opts.raw_output);
                 had_error = true;
                 continue;
             };
@@ -2817,7 +2857,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
                 .follow_final_symlink = true,
             }) catch {
                 _ = files.pop();
-                if (!opts.no_messages) std.debug.print("zgrep: {s}: {s}\n", .{ op, eName(.NOMEM) });
+                if (!opts.no_messages) writePathError(gpa, op, eName(.NOMEM), opts.raw_output);
                 had_error = true;
             };
         }
@@ -2889,6 +2929,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             .stop_on_nonmatch = opts.stop_on_nonmatch,
             .encoding = scan.parseEncoding(opts.encoding) orelse .auto,
             .json = opts.json,
+            .raw_output = opts.raw_output,
             .provenance = opts.provenance,
             .binary_report = binaryReport(opts.binary_files),
         },
@@ -3011,7 +3052,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     var stats_matched_lines: usize = 0;
     for (slots, 0..) |*s, i| {
         if (s.err) |e| {
-            std.debug.print("zgrep: {s}: {s}\n", .{ ctx.files[i], eName(e) });
+            writePathError(gpa, ctx.files[i], eName(e), opts.raw_output);
             stats_err += 1;
         } else if (s.done) {
             stats_files += 1;
@@ -3031,7 +3072,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     var exec_failed = false;
     if (opts.exec_cmd) |tmpl| {
         if (exec_matched.len > 0) {
-            if (!runExecAll(init.io, gpa, files.items, exec_matched, tmpl, opts.no_messages)) {
+            if (!runExecAll(init.io, gpa, files.items, exec_matched, tmpl, opts.no_messages, opts.raw_output)) {
                 exec_failed = true;
             }
         }
@@ -3743,6 +3784,22 @@ test "parseArgs: la numeracion arranca APAGADA (0.4.0) y -n la enciende" {
         try std.testing.expect(!o5.show_line_no);
         try std.testing.expect(o5.json);
     }
+}
+
+test "parseArgs: raw output is explicit opt-in" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var safe: Options = .{};
+    const normal = [_][:0]const u8{ "zgrep", "pat", "f.txt" };
+    _ = try parseArgs(alloc, &normal, &safe);
+    try std.testing.expect(!safe.raw_output);
+
+    var raw: Options = .{};
+    const opted_in = [_][:0]const u8{ "zgrep", "--raw-output", "pat", "f.txt" };
+    _ = try parseArgs(alloc, &opted_in, &raw);
+    try std.testing.expect(raw.raw_output);
 }
 
 test "parseArgs: -x, -f, -s, --no-line-number, -Z/-0, -A/-B/-C" {
