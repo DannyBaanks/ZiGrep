@@ -118,12 +118,31 @@ fn dirSize(dir: *vfs.AnchoredDir) u64 {
 
 /// �Queda algún fichero de bloqueo dentro? Zig no crea locks (verificado),
 /// pero otros sistemas de build sí, así que se comprueba por si acaso.
+/// Nombres EXACTOS de los locks transitorios de una operación en vuelo.
+///
+/// El substring "lock" produjo dos tipos de falso positivo:
+///   * "clock" dentro de un nombre cualquiera (p. ej. filesystem_clock.o
+///     de libc++) marcaba ACTIVO un árbol muerto y lo congelaba;
+///   * los lockfiles de manifiesto (Cargo.lock, yarn.lock, flake.lock…)
+///     viven SIEMPRE en el árbol, así que un sufijo ".lock" tampoco indica
+///     nada vivo.
+/// Solo cuentan los locks de operación, que desaparecen al terminarla. La
+/// señal fiable de build vivo sigue siendo el proceso (procsHomeActive).
+fn isOperationLockName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "index.lock") or // git: index a medias
+        std.mem.eql(u8, name, "config.lock") or // git: config a medias
+        std.mem.eql(u8, name, "HEAD.lock") or // git: ref a medias
+        std.mem.eql(u8, name, "shallow.lock") or // git: fetch --depth a medias
+        std.mem.eql(u8, name, "lock") or // mercurial / pijul: repositorio en uso
+        std.mem.eql(u8, name, ".pnpm-debug-lock"); // pnpm: store a medias
+}
+
 fn hasLockFile(dir: *vfs.AnchoredDir) bool {
     var iterator = dir.iterator();
     while (true) {
         const entry = iterator.next(dir.io) catch return false;
         const e = entry orelse break;
-        if (std.mem.indexOf(u8, e.name, "lock") != null) return true;
+        if (isOperationLockName(e.name)) return true;
         if (e.kind == .directory and
             !std.mem.eql(u8, e.name, ".") and !std.mem.eql(u8, e.name, ".."))
         {
@@ -802,4 +821,58 @@ test "cache cleanup still removes an ordinary cache tree" {
     opened.dir.close();
     try opened.parent.deleteDir("ordinary");
     try std.testing.expect(vfs.stat(io, cache_path, false) == null);
+}
+
+test "isOperationLockName: solo locks transitorios de operación" {
+    // Operación en vuelo: el fichero muere con la operación.
+    try std.testing.expect(isOperationLockName("index.lock"));
+    try std.testing.expect(isOperationLockName("config.lock"));
+    try std.testing.expect(isOperationLockName("HEAD.lock"));
+    try std.testing.expect(isOperationLockName("shallow.lock"));
+    try std.testing.expect(isOperationLockName("lock"));
+    try std.testing.expect(isOperationLockName(".pnpm-debug-lock"));
+    // Regresión: "clock" contiene "lock" y congelaba el árbol como ACTIVA.
+    try std.testing.expect(!isOperationLockName("filesystem_clock.o"));
+    try std.testing.expect(!isOperationLockName("clock"));
+    // Lockfiles de manifiesto: viven SIEMPRE; no son señal de vida.
+    try std.testing.expect(!isOperationLockName("Cargo.lock"));
+    try std.testing.expect(!isOperationLockName("yarn.lock"));
+    try std.testing.expect(!isOperationLockName("flake.lock"));
+    try std.testing.expect(!isOperationLockName("package-lock.json"));
+    try std.testing.expect(!isOperationLockName("pnpm-lock.yaml"));
+}
+
+test "hasLockFile: ignora clock-files, protege locks de operación reales" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Un filesystem_clock.o solía marcar el árbol ACTIVO por el substring.
+    try tmp.dir.createDir(io, "libcxx", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "libcxx/filesystem_clock.o", .data = "obj" });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const libcxx_path = try std.fmt.bufPrintZ(&path_buf, ".zig-cache/tmp/{s}/libcxx", .{tmp.sub_path[0..]});
+    var opened = openTarget(io, libcxx_path).?;
+    defer {
+        opened.dir.close();
+        opened.parent.close();
+    }
+    try std.testing.expect(!hasLockFile(&opened.dir));
+
+    // Un index.lock de git, en profundidad, sí debe proteger el árbol
+    // (ejercita también la recursión por subdirectorios).
+    try tmp.dir.createDir(io, "gitmid", .default_dir);
+    try tmp.dir.createDir(io, "gitmid/.git", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "gitmid/.git/index.lock", .data = "" });
+
+    const git_path = try std.fmt.bufPrintZ(&path_buf, ".zig-cache/tmp/{s}/gitmid", .{tmp.sub_path[0..]});
+    var git_opened = openTarget(io, git_path).?;
+    defer {
+        git_opened.dir.close();
+        git_opened.parent.close();
+    }
+    try std.testing.expect(hasLockFile(&git_opened.dir));
 }
