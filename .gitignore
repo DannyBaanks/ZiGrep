@@ -19,3 +19,4 @@ __pycache__/
 bindings/python/build/
 **/*.egg-info/
 fuzz-out/
+/.isymcp-duet
