@@ -428,6 +428,307 @@ fn emitReplacedLine(
     try out.append(gpa, out_sep);
 }
 
+/// Line number and start of the line holding a position, advanced forward
+/// only (the spans of a buffer come in order), so numbering every match of a
+/// file costs one pass over it.
+const LineCursor = struct {
+    data: []const u8,
+    pos: usize = 0,
+    no: usize = 1,
+    start: usize = 0,
+
+    fn seek(self: *LineCursor, to: usize) void {
+        std.debug.assert(to >= self.pos);
+        const chunk = self.data[self.pos..to];
+        self.no += std.mem.count(u8, chunk, "\n");
+        if (std.mem.findScalarLast(u8, chunk, '\n')) |k| self.start = self.pos + k + 1;
+        self.pos = to;
+    }
+};
+
+/// Every match of a `-U` buffer, in order, with rg's iteration rule (the
+/// Rust regex `find_iter`): an empty match right where the previous one
+/// ended is not a new match, and neither is one past the final '\n'.
+fn multilineSpans(gpa: Allocator, data: []const u8, searcher: *const Searcher) Allocator.Error![]Match {
+    var spans: std.ArrayList(Match) = .empty;
+    errdefer spans.deinit(gpa);
+    var it = try searcher.spanIterator(gpa, data, 0);
+    defer it.deinit();
+    var prev_end: ?usize = null;
+    while (it.next()) |m| {
+        if (m.start == m.end) {
+            if (prev_end != null and prev_end.? == m.start) continue;
+            if (m.start == data.len and data.len > 0 and data[data.len - 1] == '\n') continue;
+        }
+        try spans.append(gpa, m);
+        prev_end = m.end;
+    }
+    return spans.toOwnedSlice(gpa);
+}
+
+/// Start of the line after the one holding the last byte of `m` (the line
+/// of `m.start` when it is empty): where the lines `m` covers end.
+fn spanLinesEnd(data: []const u8, m: Match) usize {
+    const last = if (m.end > m.start) m.end - 1 else m.start;
+    const nl = std.mem.findScalarPos(u8, data, @min(last, data.len), '\n') orelse return data.len;
+    return nl + 1;
+}
+
+/// `-U` (rg --multiline) with a pattern that can match '\n': the buffer is
+/// one record and EVERY match is reported. It used to stop at the first one
+/// (`findSpan(data, 0)` once per file): `-U -c 'foo\nbar'` said 1 where rg
+/// says 2, and `-U -o` printed 2 lines of a file where rg printed millions.
+///
+/// rg's output, mode by mode:
+///   * matches whose lines touch or are adjacent form one block (rg's
+///     multi-line sink merges them); `-m N` counts blocks;
+///   * lines: every line of a block once, with its own number and offset;
+///   * `-o`: every line piece of every match that is not empty, numbered by
+///     its own line, `-b` giving the offset of the MATCH (rg does the same);
+///     with `-r` one replacement per match;
+///   * `-r` alone: the block's bytes with each match replaced, printed line
+///     by line and numbered from the block's first line;
+///   * `--column`: the column of the block's first match, on every line;
+///   * `-c` and `--count-matches`: matches, not lines (rg counts with
+///     find_iter over the matched blocks).
+fn scanBufferMulti(
+    gpa: Allocator,
+    data: []const u8,
+    searcher: *const Searcher,
+    path: []const u8,
+    show_path: bool,
+    mode: Mode,
+    config: ScanConfig,
+    out: *std.ArrayList(u8),
+) Allocator.Error!BufferResult {
+    var res: BufferResult = .{};
+    const spans = try multilineSpans(gpa, data, searcher);
+    defer gpa.free(spans);
+    if (spans.len == 0) return res;
+    res.matched = true;
+    if (mode == .quiet or mode == .files or mode == .files_without_match) {
+        res.lines = 1;
+        return res;
+    }
+
+    // Two forward-only cursors: one finds where the blocks end, the other
+    // numbers what gets printed (a fresh one per block was quadratic).
+    var cursor: LineCursor = .{ .data = data };
+    var emit_cursor: LineCursor = .{ .data = data };
+    var printed_any = false;
+    var blocks: usize = 0;
+    var i: usize = 0;
+    while (i < spans.len) {
+        if (config.max_count) |mc| {
+            if (blocks >= mc) break;
+        }
+        // The block: spans[i..j], over the lines [blk_start, blk_end).
+        var blk_end = spanLinesEnd(data, spans[i]);
+        var j = i + 1;
+        while (j < spans.len) : (j += 1) {
+            cursor.seek(spans[j].start);
+            const ls = cursor.start;
+            if (ls > blk_end) break;
+            blk_end = @max(blk_end, spanLinesEnd(data, spans[j]));
+        }
+        const block = spans[i..j];
+        blocks += 1;
+        res.lines += block.len;
+        res.matches += block.len;
+        if (mode == .lines) {
+            if (heading_mode and !config.json and !printed_any) {
+                try emitHeading(out, gpa, path, config.raw_output);
+            }
+            printed_any = true;
+            try emitMultiBlock(out, gpa, config, path, show_path, data, block, blk_end, &emit_cursor);
+        }
+        i = j;
+    }
+    return res;
+}
+
+/// Prints one block of `scanBufferMulti` (see there for the rules).
+fn emitMultiBlock(
+    out: *std.ArrayList(u8),
+    gpa: Allocator,
+    cfg: ScanConfig,
+    path: []const u8,
+    show_path: bool,
+    data: []const u8,
+    block: []const Match,
+    blk_end: usize,
+    cur: *LineCursor,
+) Allocator.Error!void {
+    if (cfg.only_matching) {
+        for (block) |m| {
+            if (m.end == m.start) continue;
+            cur.seek(m.start);
+            if (cfg.replace) |rep| {
+                const le = visibleLineEnd(data, cur.start, cfg.crlf);
+                if (cfg.json) {
+                    try out_json.emitLineEvent(out, gpa, .{
+                        .path = path,
+                        .line_no = cur.no,
+                        .line_start = cur.start,
+                        .line_bytes = data[cur.start..le],
+                        .span = .{ .start = @min(m.start, le) - cur.start, .end = @min(m.end, le) - cur.start },
+                        .kind = .occurrence,
+                        .text = rep,
+                    });
+                    continue;
+                }
+                try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', cur.no, cfg.null_filename, cfg.color, if (cfg.byte_offset) m.start else null, cfg.raw_output);
+                try platform.appendTerminalText(out, gpa, rep, cfg.raw_output);
+                try out.append(gpa, out_sep);
+                continue;
+            }
+            // One record per line piece of the match, empty pieces dropped.
+            var p = m.start;
+            while (p < m.end) {
+                cur.seek(p);
+                const nl = std.mem.findScalarPos(u8, data[0..m.end], p, '\n');
+                var piece_end = nl orelse m.end;
+                const le = visibleLineEnd(data, cur.start, cfg.crlf);
+                if (piece_end > le) piece_end = @max(p, le);
+                if (piece_end > p) {
+                    if (cfg.json) {
+                        try out_json.emitLineEvent(out, gpa, .{
+                            .path = path,
+                            .line_no = cur.no,
+                            .line_start = cur.start,
+                            .line_bytes = data[cur.start..le],
+                            .span = .{ .start = p - cur.start, .end = piece_end - cur.start },
+                            .kind = .occurrence,
+                            .text = data[p..piece_end],
+                        });
+                    } else {
+                        try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', cur.no, cfg.null_filename, cfg.color, if (cfg.byte_offset) m.start else null, cfg.raw_output);
+                        if (cfg.color) try out.appendSlice(gpa, color_match);
+                        try platform.appendTerminalText(out, gpa, data[p..piece_end], cfg.raw_output);
+                        if (cfg.color) try out.appendSlice(gpa, color_off);
+                        try out.append(gpa, out_sep);
+                    }
+                }
+                p = (nl orelse break) + 1;
+            }
+        }
+        return;
+    }
+
+    cur.seek(block[0].start);
+    const first_no = cur.no;
+    const blk_start = cur.start;
+    var vis_end = blk_end;
+    if (vis_end > blk_start and data[vis_end - 1] == '\n') vis_end -= 1;
+    if (cfg.crlf and vis_end > blk_start and data[vis_end - 1] == '\r') vis_end -= 1;
+
+    if (cfg.replace) |rep| {
+        // rg: the block's bytes with every match replaced (a replaced '\n'
+        // joins two lines), then printed line by line, numbered from the
+        // block's first line.
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        var from = blk_start;
+        for (block) |m| {
+            if (m.end == m.start) continue;
+            try buf.appendSlice(gpa, data[from..m.start]);
+            try buf.appendSlice(gpa, rep);
+            from = m.end;
+        }
+        if (from < blk_end) try buf.appendSlice(gpa, data[from..blk_end]);
+        if (buf.items.len > 0 and buf.items[buf.items.len - 1] == '\n') buf.items.len -= 1;
+        if (cfg.json) {
+            const m0 = block[0];
+            try out_json.emitLineEvent(out, gpa, .{
+                .path = path,
+                .line_no = first_no,
+                .line_start = blk_start,
+                .line_bytes = data[blk_start..vis_end],
+                .span = .{ .start = @min(m0.start, vis_end) - blk_start, .end = @min(m0.end, vis_end) - blk_start },
+                .kind = .match,
+                .text = buf.items,
+            });
+            return;
+        }
+        // rg's `-b` here counts the REPLACED bytes printed so far.
+        var no = first_no;
+        var off = blk_start;
+        var pieces = std.mem.splitScalar(u8, buf.items, '\n');
+        while (pieces.next()) |piece| : (no += 1) {
+            const text = if (cfg.crlf and piece.len > 0 and piece[piece.len - 1] == '\r') piece[0 .. piece.len - 1] else piece;
+            try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', no, cfg.null_filename, cfg.color, if (cfg.byte_offset) off else null, cfg.raw_output);
+            try platform.appendTerminalText(out, gpa, text, cfg.raw_output);
+            try out.append(gpa, out_sep);
+            off += piece.len + 1;
+        }
+        return;
+    }
+
+    // Every line of the block once. `k` is the first span that may still
+    // touch the current line (spans are ordered and do not overlap).
+    var ls = blk_start;
+    var no = first_no;
+    var k: usize = 0;
+    while (ls < blk_end) {
+        const raw = std.mem.findScalarPos(u8, data, ls, '\n') orelse data.len;
+        const le = if (cfg.crlf and raw > ls and data[raw - 1] == '\r') raw - 1 else raw;
+        const line = data[ls..le];
+        // Skip the spans that ended before this line: a non-empty one that
+        // ends at `ls` consumed the previous line's '\n' and stops there.
+        while (k < block.len and (if (block[k].end > block[k].start) block[k].end <= ls else block[k].start < ls)) k += 1;
+        // The first span on this line, clipped to it (a match that started
+        // on an earlier line starts at column 1 here, as in rg).
+        var first: ?Match = null;
+        if (k < block.len and block[k].start <= raw) {
+            const m = block[k];
+            const s = @max(m.start, ls) - ls;
+            first = .{ .start = @min(s, line.len), .end = @min(@max(m.end, ls) - ls, line.len) };
+        }
+        if (cfg.json) {
+            try out_json.emitLineEvent(out, gpa, .{
+                .path = path,
+                .line_no = no,
+                .line_start = ls,
+                .line_bytes = line,
+                .span = first,
+                .kind = .match,
+                .text = line,
+            });
+        } else {
+            try emitPrefix(out, gpa, path, show_path, cfg.show_line_no, ':', no, cfg.null_filename, cfg.color, if (cfg.byte_offset) ls else null, cfg.raw_output);
+            if (cfg.column) {
+                // rg prints the column of the BLOCK's first match on every
+                // line of the block.
+                var cbuf: [24]u8 = undefined;
+                const c = std.fmt.bufPrint(&cbuf, "{d}:", .{block[0].start - blk_start + 1}) catch unreachable;
+                try out.appendSlice(gpa, c);
+            }
+            if (cfg.color) {
+                var from: usize = 0;
+                var q = k;
+                while (q < block.len and block[q].start <= raw) : (q += 1) {
+                    const m = block[q];
+                    const s = @min(@max(m.start, ls) - ls, line.len);
+                    const e = @min(@max(m.end, ls) - ls, line.len);
+                    if (e <= s or s < from) continue;
+                    try platform.appendTerminalText(out, gpa, line[from..s], cfg.raw_output);
+                    try out.appendSlice(gpa, color_match);
+                    try platform.appendTerminalText(out, gpa, line[s..e], cfg.raw_output);
+                    try out.appendSlice(gpa, color_off);
+                    from = e;
+                }
+                try platform.appendTerminalText(out, gpa, line[from..], cfg.raw_output);
+            } else {
+                try platform.appendTerminalText(out, gpa, line, cfg.raw_output);
+            }
+            try out.append(gpa, out_sep);
+        }
+        if (raw >= data.len) break;
+        ls = raw + 1;
+        no += 1;
+    }
+}
+
 /// `-U`: rg prints each LINE the match spans, separately.
 fn emitSpannedLines(
     out: *std.ArrayList(u8),
@@ -587,13 +888,30 @@ const LineRef = struct { start: usize, end: usize, no: usize };
 fn scanBufferLines(
     gpa: Allocator,
     data: []const u8,
-    searcher: *const Searcher,
+    searcher_in: *const Searcher,
     path: []const u8,
     show_path: bool,
     mode: Mode,
     config: ScanConfig,
     out: *std.ArrayList(u8),
 ) Allocator.Error!BufferResult {
+    // `-U` with a pattern that can cross a newline: every match of the
+    // buffer, as rg -U reports them. `-v` and `--passthru` keep the record
+    // loop below; a pattern that cannot match '\n' is searched line by line
+    // (rg does the same: `-U -c foo` counts lines).
+    var searcher = searcher_in;
+    const multi = config.multiline and searcher.canMatchNewline();
+    if (multi and !config.invert and !config.passthru) {
+        return scanBufferMulti(gpa, data, searcher, path, show_path, mode, config, out);
+    }
+    // ... with its spans per line too (`^`/`$` are per line either way).
+    var line_searcher: Searcher = undefined;
+    if (config.multiline and !multi) {
+        line_searcher = searcher.*;
+        line_searcher.multiline = false;
+        searcher = &line_searcher;
+    }
+
     var res: BufferResult = .{};
 
     var ring: []LineRef = &.{};
@@ -619,7 +937,7 @@ fn scanBufferLines(
     var maxed = false;
 
     while (line_start < data.len) {
-        const raw_end = if (config.multiline)
+        const raw_end = if (multi)
             data.len
         else
             std.mem.findScalarPos(u8, data, line_start, recordSep(config)) orelse data.len;
@@ -633,7 +951,7 @@ fn scanBufferLines(
         // goes back out (that is what rg and grep do).
         const print_slice = data[line_start..raw_end];
         const has_match = blk: {
-            if (config.multiline) {
+            if (multi) {
                 multi_span = searcher.findSpan(data, 0);
                 break :blk multi_span != null;
             }
@@ -665,7 +983,7 @@ fn scanBufferLines(
                     try emitHeading(out, gpa, path, config.raw_output);
                     printed_any = true;
                 }
-                if (config.multiline) {
+                if (multi) {
                     if (multi_span) |sp| {
                         if (config.only_matching) {
                             try emitSpanOnce(out, gpa, config, path, show_path, line_no, line_start, data[sp.start..sp.end]);
@@ -2912,5 +3230,105 @@ test "scanFile: pseudo files of unknown size are read to EOF" {
         try std.testing.expect(res.err == null);
         try std.testing.expect(res.matched);
         try std.testing.expect(res.lines > 0);
+    }
+}
+
+fn runMulti(data: []const u8, pattern: []const u8, mode: Mode, config: ScanConfig) !struct { out: []u8, res: BufferResult } {
+    // `search.build` allocations live for the process (the CLI never frees
+    // them); the page allocator keeps `std.testing.allocator` leak-free.
+    const searcher = try search.build(std.heap.page_allocator, &.{pattern}, .{ .multiline = true });
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(std.testing.allocator);
+    var cfg = config;
+    cfg.multiline = true;
+    const res = try scanBuffer(std.testing.allocator, data, &searcher, "f", false, mode, cfg, &out);
+    return .{ .out = try out.toOwnedSlice(std.testing.allocator), .res = res };
+}
+
+test "scanBuffer -U: every match of the buffer is reported, not only the first" {
+    // It used to call findSpan(data, 0) once per file: `-U -c 'foo\nbar'`
+    // said 1 here (rg -U: 2) and `-U -o` printed only the first match.
+    const gpa = std.testing.allocator;
+    const data = "foo\nbar\nxx\nfoo\nbar\n";
+    // A literal with a newline and a real regex take different searchers.
+    for ([_][]const u8{ "foo\\nbar", "fo+\\nbar" }) |pat| {
+        {
+            const r = try runMulti(data, pat, .count, .{});
+            defer gpa.free(r.out);
+            try std.testing.expectEqual(@as(usize, 2), r.res.lines);
+        }
+        {
+            const r = try runMulti(data, pat, .lines, .{ .show_line_no = true });
+            defer gpa.free(r.out);
+            try std.testing.expectEqualStrings("1:foo\n2:bar\n4:foo\n5:bar\n", r.out);
+        }
+        {
+            // rg -U -o: one record per line piece; -b is the MATCH's offset.
+            const r = try runMulti(data, pat, .lines, .{ .only_matching = true, .byte_offset = true, .show_line_no = true });
+            defer gpa.free(r.out);
+            try std.testing.expectEqualStrings("1:0:foo\n2:0:bar\n4:11:foo\n5:11:bar\n", r.out);
+        }
+        {
+            const r = try runMulti(data, pat, .files, .{});
+            defer gpa.free(r.out);
+            try std.testing.expect(r.res.matched);
+        }
+        {
+            // --json: one event per output line, with absolute bytes.
+            const r = try runMulti(data, pat, .lines, .{ .json = true, .only_matching = true });
+            defer gpa.free(r.out);
+            try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, r.out, "\"type\":\"occurrence\""));
+            try std.testing.expect(std.mem.find(u8, r.out, "\"line\":4,\"column\":1,\"byte_start\":11,\"byte_end\":14") != null);
+        }
+    }
+    // Matches that share or touch lines: each line is printed once, and
+    // -c / --count-matches count matches (rg -U: 3 and 3).
+    const data2 = "foo\nbar foo\nbar\nzz foo\nbar\n";
+    {
+        const r = try runMulti(data2, "foo\\nbar", .lines, .{ .show_line_no = true });
+        defer gpa.free(r.out);
+        try std.testing.expectEqualStrings("1:foo\n2:bar foo\n3:bar\n4:zz foo\n5:bar\n", r.out);
+    }
+    {
+        const r = try runMulti(data2, "foo\\nbar", .count_matches, .{});
+        defer gpa.free(r.out);
+        try std.testing.expectEqual(@as(usize, 3), r.res.matches);
+    }
+    {
+        const r = try runMulti(data2, "foo\\nbar", .lines, .{ .only_matching = true, .show_line_no = true });
+        defer gpa.free(r.out);
+        try std.testing.expectEqualStrings("1:foo\n2:bar\n2:foo\n3:bar\n4:foo\n5:bar\n", r.out);
+    }
+}
+
+test "scanBuffer -U: a pattern that cannot match a newline is searched by lines" {
+    // rg's rule (and ours): `-U -c foo` counts LINES. As one record, every
+    // match of the buffer would be counted.
+    const gpa = std.testing.allocator;
+    const r = try runMulti("foo foo\nx\nfoo\n", "fo+", .count, .{});
+    defer gpa.free(r.out);
+    try std.testing.expectEqual(@as(usize, 2), r.res.lines);
+}
+
+test "scanBuffer -U: a negated class crosses the newline (rg -U)" {
+    // `[^x]` dropped '\n' even with -U, so `a[^x]b` never matched "a\nb":
+    // `-U -c` said 0 here, rg -U says 1.
+    const gpa = std.testing.allocator;
+    const r = try runMulti("xa\nbx\n", "a[^x]b", .count, .{});
+    defer gpa.free(r.out);
+    try std.testing.expectEqual(@as(usize, 1), r.res.lines);
+}
+
+test "scanBuffer -z: a regex with a long required literal sees whole records" {
+    // The literal prefilter split the haystack on '\n', which is not a
+    // record boundary with -z: `foo.bar` missed the record "foo\nbar" and
+    // `^bar` matched it mid-record (grep -z: 1 and 0).
+    const data = "foo\nbar\x00foo\x00";
+    inline for (.{ .{ "foo.bar", 1 }, .{ "^bar", 0 } }) |c| {
+        const searcher = try search.build(std.heap.page_allocator, &.{c[0]}, .{ .null_data = true });
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(std.testing.allocator);
+        const res = try scanBuffer(std.testing.allocator, data, &searcher, "f", false, .count, .{ .null_data = true }, &out);
+        try std.testing.expectEqual(@as(usize, c[1]), res.lines);
     }
 }

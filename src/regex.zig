@@ -67,6 +67,8 @@ const Parser = struct {
     i: usize = 0,
     icase: bool,
     dot_newline: bool = false,
+    /// `-U`: classes keep `\n` (see `parseClass`).
+    multiline: bool = false,
     depth: u32 = 0,
 
     fn peek(self: *Parser) ?u8 {
@@ -305,7 +307,10 @@ const Parser = struct {
         // A line never contains '\n'... unless the class asked for it: `[\s\S]`
         // is THE way to cross a newline with `-U`, so the pruning must not eat
         // the newline the pattern explicitly included.
-        if (!self.dot_newline and !wants_newline) set['\n'] = false;
+        // With `-U` the haystack is the whole buffer and a class means what it
+        // says, as in rg: `[^x]` matches `\n` too. Pruning it made `a[^x]b`
+        // miss "a\nb" (rg -U finds it). Only `.` stays on its line there.
+        if (!self.dot_newline and !self.multiline and !wants_newline) set['\n'] = false;
         return self.newNode(.{ .set = set });
     }
 
@@ -359,11 +364,14 @@ pub const ParseOptions = struct {
     /// `--null-data`: a record may contain \n, so `.` and the character
     /// classes must not exclude it (grep -z semantics).
     dot_newline: bool = false,
+    /// `-U`: the haystack is the whole buffer, so a character class keeps
+    /// `\n` (`[^x]` crosses lines, as in rg -U); `.` still does not.
+    multiline: bool = false,
 };
 
 /// Parses `pattern` into an AST allocated in `arena`.
 pub fn parse(arena: Allocator, pattern: []const u8, o: ParseOptions) CompileError!*Node {
-    var p: Parser = .{ .a = arena, .src = pattern, .icase = o.icase, .dot_newline = o.dot_newline };
+    var p: Parser = .{ .a = arena, .src = pattern, .icase = o.icase, .dot_newline = o.dot_newline, .multiline = o.multiline };
     const n = try p.parseAlt();
     if (p.i != pattern.len) return fail("unmatched )");
     return n;
@@ -1788,4 +1796,20 @@ test "regex: -w edges are zero-width (the separators stay out of the span)" {
     try std.testing.expect(try testMatch("^foo$", "foo", .{ .word = true }));
     try std.testing.expect(try testMatch("fo+", "foofoo foo", .{ .word = true }));
     try std.testing.expect(!try testMatch("fo+", "foofoo xfoo", .{ .word = true }));
+}
+
+test "regex: with -U a negated class keeps the newline" {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const multi = try parse(arena.allocator(), "a[^x]b", .{ .multiline = true });
+    try std.testing.expect(multi.cat[1].set['\n']);
+    // A line search still prunes it (a line holds no '\n').
+    const line = try parse(arena.allocator(), "a[^x]b", plain);
+    try std.testing.expect(!line.cat[1].set['\n']);
+    const prog = try compile(std.heap.page_allocator, multi);
+    const d = try Dfa.create(std.heap.page_allocator, prog);
+    defer d.deinit();
+    const m = d.nextMatchMulti("xa\nbx\n", 0, 6).?;
+    try std.testing.expectEqual(@as(usize, 1), m.start);
+    try std.testing.expectEqual(@as(usize, 4), m.end);
 }
