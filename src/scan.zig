@@ -2539,6 +2539,38 @@ test "scanBuffer: span modes reuse adversarial regex boundaries" {
     try std.testing.expectEqualStrings("XXXX\n", out.items);
 }
 
+test "scanBuffer -w on the regex path: spans hold the word, not its separators" {
+    // `-w` used to compile to `(^|\W)P($|\W)`, so every span-producing mode
+    // got the separators: `-o` printed "foo " and ",foo", `-b` was off by
+    // one, --replace ate the spaces ("XfooXbar"). grep/rg: "foo" x3.
+    const pa = std.heap.page_allocator;
+    const data = "foo foo,foo bar\n";
+    for ([_]search.BuildOptions{ .{ .word = true }, .{ .word = true, .fixed = true } }) |bo| {
+        // -F with several patterns goes to the regex path too.
+        const pats: []const []const u8 = if (bo.fixed) &.{ "foo", "zzz" } else &.{"fo+"};
+        const searcher = try search.build(pa, pats, bo);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(std.testing.allocator);
+
+        _ = try scanBuffer(std.testing.allocator, data, &searcher, "f", false, .lines, .{ .only_matching = true, .byte_offset = true }, &out);
+        try std.testing.expectEqualStrings("0:foo\n4:foo\n8:foo\n", out.items);
+
+        out.clearRetainingCapacity();
+        _ = try scanBuffer(std.testing.allocator, data, &searcher, "f", false, .lines, .{ .replace = "X" }, &out);
+        try std.testing.expectEqualStrings("X X,X bar\n", out.items);
+
+        out.clearRetainingCapacity();
+        const counted = try scanBuffer(std.testing.allocator, data, &searcher, "f", false, .count_matches, .{}, &out);
+        try std.testing.expectEqual(@as(usize, 3), counted.matches);
+    }
+    // GNU grep retries later starts: only the last "foo" is a whole word.
+    const searcher = try search.build(pa, &.{"fo+"}, .{ .word = true });
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    _ = try scanBuffer(std.testing.allocator, "foofoo foo\nfoofoo\n", &searcher, "f", false, .lines, .{ .only_matching = true, .byte_offset = true }, &out);
+    try std.testing.expectEqualStrings("7:foo\n", out.items);
+}
+
 test "scanBuffer: -z makes NUL the RECORD separator, not the field separator" {
     // GNU grep -z prints `1:record<NUL>`, the ':' stays a colon.
     out_sep = 0;
