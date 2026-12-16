@@ -899,6 +899,12 @@ zgrep --queries-file q.jsonl a.txt b.txt     # las rutas de la línea son el def
 * Cada consulta corre como `zgrep --json --sort <flags globales> <"flags"> -e
   <"pattern"> -- <"paths" o las rutas de la línea>`. Las banderas globales
   (`-i`, `-w`, `-C2`...) valen para todas; `"flags"` añade por consulta.
+* `"flags"` es una lista permitida: solo banderas que cambian qué coincide y
+  cómo se informa (`-i`, `-w`, `-x`, `-F`, `-G`, `-v`, `-c`, `-l`, `-L`, `-o`,
+  `-m`, `-A/-B/-C`, `--include/--exclude`, `-t/--type-not`, `--max-depth`,
+  `-S`, `-U`, `--provenance`...). Cualquier otra (`--pre`, `--pre-glob`,
+  `--exec`, `--setup`, `--cache`, `--force`, presupuestos, hilos) hace fallar
+  esa consulta con `rc` 2: el fichero es dato y no puede ejecutar nada.
 * Cada evento lleva `query_id`; cada consulta cierra con `query_end` (`rc`,
   `returned`, `omitted`, `truncated`, `error`); el stream cierra con `summary`.
 * Orden determinista (`--sort`): el lote es byte a byte lo mismo que N procesos
