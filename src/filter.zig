@@ -181,7 +181,184 @@ fn braceMatch(text: []const u8, rest: []const u8, prefix_buf: *[max_glob_len]u8,
 }
 
 /// `*`, `?`, `**`, `[...]` and `\x` over one text, no braces.
+///
+/// A pattern with at most one star token is matched by the backtracking
+/// `globBacktrack` (with a single star its loop is O(pattern x text)). With
+/// two or more, plain backtracking is exponential (`*a*a*a*a*a*a*b` against a
+/// 60-char name took seconds, so a cloned repo's `.gitignore` could hang a
+/// search), so those go through `globNfa`, which simulates every possible
+/// position at once in O(pattern x text) time with the same semantics.
 fn globCore(text: []const u8, pat: []const u8) bool {
+    if (starTokens(pat) >= 2) return globNfa(text, pat);
+    return globBacktrack(text, pat);
+}
+
+/// How many star tokens (`*`, `**`, `**/`, ...) `pat` holds, capped at 2.
+fn starTokens(pat: []const u8) usize {
+    var n: usize = 0;
+    var p: usize = 0;
+    while (p < pat.len) {
+        const tok = tokAt(pat, p);
+        if (tok.kind != .one) {
+            n += 1;
+            if (n >= 2) return n;
+        }
+        p = tok.next;
+    }
+    return n;
+}
+
+const TokKind = enum {
+    /// One character: a literal, `?`, `[...]` or `\x`.
+    one,
+    /// `*`: any run without '/'.
+    star,
+    /// `**` not followed by '/' (incl. a trailing one): any run, '/' too.
+    dstar,
+    /// `**/`: nothing, or any run ending in '/' (zero or more segments).
+    dstar_slash,
+};
+const Tok = struct { kind: TokKind, next: usize };
+
+/// The token that starts at `pat[p]` (p < pat.len) and where the next one
+/// starts. The split depends on the pattern alone, never on the text, and
+/// mirrors `globBacktrack`'s left-to-right reading exactly.
+fn tokAt(pat: []const u8, p: usize) Tok {
+    switch (pat[p]) {
+        '*' => {
+            if (p + 1 < pat.len and pat[p + 1] == '*') {
+                var q = p + 2;
+                while (q < pat.len and pat[q] == '*') q += 1;
+                if (q < pat.len and pat[q] == '/') return .{ .kind = .dstar_slash, .next = q + 1 };
+                return .{ .kind = .dstar, .next = q };
+            }
+            return .{ .kind = .star, .next = p + 1 };
+        },
+        '[' => {
+            // A class's length does not depend on the character tested.
+            if (classMatch(pat[p..], 0)) |r| return .{ .kind = .one, .next = p + r.len };
+            return .{ .kind = .one, .next = p + 1 };
+        },
+        '\\' => return .{ .kind = .one, .next = if (p + 1 >= pat.len) p + 1 else p + 2 },
+        else => return .{ .kind = .one, .next = p + 1 },
+    }
+}
+
+/// Whether the one-character token at `pat[p]` matches `ch` (same rules as
+/// the single-character cases of `globBacktrack`).
+fn oneMatches(pat: []const u8, p: usize, ch: u8) bool {
+    switch (pat[p]) {
+        '?' => return ch != '/',
+        '[' => {
+            const r = classMatch(pat[p..], ch) orelse return ch == '[';
+            return r.matched and ch != '/';
+        },
+        '\\' => {
+            if (p + 1 >= pat.len) return ch == '\\';
+            return ch == pat[p + 1];
+        },
+        else => |c| return ch == c,
+    }
+}
+
+/// Bitset words kept on the stack (patterns up to 2047 bytes); longer
+/// patterns borrow them from the page allocator.
+const nfa_stack_words = 32;
+
+inline fn bitGet(set: []const u64, i: usize) bool {
+    return ((set[i >> 6] >> @intCast(i & 63)) & 1) != 0;
+}
+inline fn bitSet(set: []u64, i: usize) void {
+    set[i >> 6] |= @as(u64, 1) << @intCast(i & 63);
+}
+
+/// Adds the empty-match moves: every star token may match nothing. Moves
+/// only go forward, so one increasing pass reaches the full closure.
+fn nfaClosure(pat: []const u8, set: []u64) void {
+    var p: usize = 0;
+    while (p < pat.len) {
+        if (set[p >> 6] == 0) {
+            p = (p | 63) + 1;
+            continue;
+        }
+        if (bitGet(set, p)) {
+            const tok = tokAt(pat, p);
+            if (tok.kind != .one) bitSet(set, tok.next);
+        }
+        p += 1;
+    }
+}
+
+/// `globBacktrack`'s language, matched as a set of live pattern offsets
+/// (Thompson-style): `cur` holds the token starts reached so far; `cur_in`
+/// marks `**/` tokens (by their start) that are inside their run, waiting
+/// for a '/' that ends it. O(pattern x text) time, no recursion.
+fn globNfa(text: []const u8, pat: []const u8) bool {
+    const words = pat.len / 64 + 1;
+    var stack: [4 * nfa_stack_words]u64 = undefined;
+    var heap: ?[]u64 = null;
+    defer if (heap) |h| std.heap.page_allocator.free(h);
+    const mem: []u64 = if (words <= nfa_stack_words) stack[0 .. 4 * words] else blk: {
+        const h = std.heap.page_allocator.alloc(u64, 4 * words) catch return globBacktrack(text, pat);
+        heap = h;
+        break :blk h;
+    };
+    var cur = mem[0..words];
+    var cur_in = mem[words .. 2 * words];
+    var nxt = mem[2 * words .. 3 * words];
+    var nxt_in = mem[3 * words .. 4 * words];
+    @memset(cur, 0);
+    @memset(cur_in, 0);
+    bitSet(cur, 0);
+    nfaClosure(pat, cur);
+
+    for (text) |ch| {
+        @memset(nxt, 0);
+        @memset(nxt_in, 0);
+        var p: usize = 0;
+        while (p < pat.len) {
+            const wi = p >> 6;
+            if (cur[wi] == 0 and cur_in[wi] == 0) {
+                p = (p | 63) + 1;
+                continue;
+            }
+            const live = bitGet(cur, p);
+            const inside = bitGet(cur_in, p);
+            if (live or inside) {
+                const tok = tokAt(pat, p);
+                if (inside or tok.kind == .dstar_slash) {
+                    // `**/`: stay inside the run; a '/' may also end it.
+                    bitSet(nxt_in, p);
+                    if (ch == '/') bitSet(nxt, tok.next);
+                }
+                if (live) switch (tok.kind) {
+                    .one => if (oneMatches(pat, p, ch)) bitSet(nxt, tok.next),
+                    .star => if (ch != '/') bitSet(nxt, p),
+                    .dstar => bitSet(nxt, p),
+                    .dstar_slash => {},
+                };
+            }
+            p += 1;
+        }
+        nfaClosure(pat, nxt);
+        var alive = false;
+        for (nxt, nxt_in) |a, b| {
+            if ((a | b) != 0) {
+                alive = true;
+                break;
+            }
+        }
+        if (!alive) return false;
+        std.mem.swap([]u64, &cur, &nxt);
+        std.mem.swap([]u64, &cur_in, &nxt_in);
+    }
+    return bitGet(cur, pat.len);
+}
+
+/// The reference matcher: plain left-to-right backtracking. Exponential in
+/// the number of star tokens, so `globCore` only uses it for patterns with at
+/// most one (and the tests use it as the oracle for `globNfa`).
+fn globBacktrack(text: []const u8, pat: []const u8) bool {
     var t: usize = 0;
     var p: usize = 0;
     while (p < pat.len) {
@@ -196,10 +373,10 @@ fn globCore(text: []const u8, pat: []const u8) bool {
                 if (pat[q] == '/') {
                     const rest = pat[q + 1 ..];
                     // zero segments, then after every '/'
-                    if (globCore(text[t..], rest)) return true;
+                    if (globBacktrack(text[t..], rest)) return true;
                     var k = t;
                     while (k < text.len) : (k += 1) {
-                        if (text[k] == '/' and globCore(text[k + 1 ..], rest)) return true;
+                        if (text[k] == '/' and globBacktrack(text[k + 1 ..], rest)) return true;
                     }
                     return false;
                 }
@@ -207,7 +384,7 @@ fn globCore(text: []const u8, pat: []const u8) bool {
                 const rest = pat[q..];
                 var k = t;
                 while (k <= text.len) : (k += 1) {
-                    if (globCore(text[k..], rest)) return true;
+                    if (globBacktrack(text[k..], rest)) return true;
                 }
                 return false;
             }
@@ -215,7 +392,7 @@ fn globCore(text: []const u8, pat: []const u8) bool {
             const rest = pat[p + 1 ..];
             var k = t;
             while (true) {
-                if (globCore(text[k..], rest)) return true;
+                if (globBacktrack(text[k..], rest)) return true;
                 if (k >= text.len or text[k] == '/') return false;
                 k += 1;
             }
@@ -906,6 +1083,129 @@ test "globMatch: rg-style globs (braces, **, classes, escapes)" {
     // gitignore flavour: braces are literal there
     try T.expect(!matchPattern("a.ts", "*.{ts,tsx}"));
     try T.expect(matchPattern("a.ts", "*.ts"));
+}
+
+test "glob: pathological multi-star patterns stay polynomial" {
+    const T = std.testing;
+    // `*a*a*a*a*a*a*b` against a 60-char name took ~3.6 s per name with the
+    // plain backtracker (about 100x per extra star).
+    const a60 = "a" ** 60;
+    try T.expect(!matchPattern(a60, "*a*a*a*a*a*a*b"));
+    try T.expect(!globMatch(a60, "*a*a*a*a*a*a*b"));
+    try T.expect(matchPattern(a60 ++ "b", "*a*a*a*a*a*a*b"));
+    try T.expect(globMatch("x/" ++ a60 ++ "b", "**/*a*a*a*a*a*a*b"));
+    try T.expect(!globMatch("x/" ++ a60, "**/*a*a*a*a*a*a*b"));
+
+    // Structural guarantee: these cannot finish at all under exponential
+    // backtracking (200 stars against 2000 chars), so completing proves the
+    // matcher is polynomial.
+    var pat_buf: [2 * 1100 + 2]u8 = undefined;
+    var text_buf: [2001]u8 = undefined;
+    @memset(text_buf[0..2000], 'a');
+    const text = text_buf[0..2000];
+    text_buf[2000] = 'b';
+    const text_b = text_buf[0..2001];
+    var n: usize = 0;
+    for (0..200) |_| {
+        pat_buf[n] = '*';
+        pat_buf[n + 1] = 'a';
+        n += 2;
+    }
+    pat_buf[n] = '*';
+    pat_buf[n + 1] = 'b';
+    const p200 = pat_buf[0 .. n + 2];
+    try T.expect(!matchPattern(text, p200));
+    try T.expect(matchPattern(text_b, p200));
+    try T.expect(!globMatch(text, p200));
+
+    // `**x` runs (cross '/') and `**/` runs (whole segments).
+    n = 0;
+    for (0..100) |_| {
+        @memcpy(pat_buf[n .. n + 3], "**a");
+        n += 3;
+    }
+    pat_buf[n] = 'b';
+    try T.expect(!matchPattern(text, pat_buf[0 .. n + 1]));
+    try T.expect(matchPattern(text_b, pat_buf[0 .. n + 1]));
+
+    var seg_buf: [2001]u8 = undefined;
+    for (0..1000) |i| {
+        seg_buf[2 * i] = 'a';
+        seg_buf[2 * i + 1] = '/';
+    }
+    seg_buf[2000] = 'c';
+    n = 0;
+    for (0..50) |_| {
+        @memcpy(pat_buf[n .. n + 5], "**/a/");
+        n += 5;
+    }
+    pat_buf[n] = 'b';
+    try T.expect(!matchPattern(&seg_buf, pat_buf[0 .. n + 1]));
+    seg_buf[2000] = 'b';
+    try T.expect(matchPattern(&seg_buf, pat_buf[0 .. n + 1]));
+
+    // A pattern longer than the NFA's stack bitsets (heap path).
+    n = 0;
+    for (0..1100) |_| {
+        pat_buf[n] = '*';
+        pat_buf[n + 1] = 'a';
+        n += 2;
+    }
+    pat_buf[n] = '*';
+    pat_buf[n + 1] = 'b';
+    const p1100 = pat_buf[0 .. n + 2];
+    try T.expect(p1100.len > nfa_stack_words * 64);
+    try T.expect(matchPattern(text_b, p1100));
+    try T.expect(!matchPattern(text, p1100));
+    try T.expect(!matchPattern(text_b[1000..], p1100)); // too few a's
+}
+
+test "glob: the NFA matches exactly what the backtracker matches" {
+    const T = std.testing;
+    // Representative globs, each checked both ways on a few texts.
+    const pats = [_][]const u8{
+        "*.zig",                 "test_*.zig", "file?.log", "**/*.ts",
+        "packages/core/**/*.ts", "vendor/**",  "a/**/b",    "**/x",
+        "a**/b",                 "**",         "***",       "**a",
+        "*a*b*",                 "a[0-9]*",    "*[!0-9]",   "*[]]*",
+        "a\\*b*",                "*\\",        "[*",        "*a/*b",
+        "*/**/*",                "**/**/x",    "a/**",      "*?*?",
+        "x/**/",                 "[/]*",       "*[^a-]*",   "**/a*/**/b*",
+    };
+    const texts = [_][]const u8{
+        "",         "a",     "foo.zig",                  "test_foo.zig", "file1.log",
+        "src/a.ts", "a.ts",  "packages/core/src/x/y.ts", "vendor/a/b/c", "a/b",
+        "a/x/y/b",  "ab",    "x",                        "q/x",          "a1",
+        "ax",       "a]",    "a*b",                      "a*bc",         "x\\",
+        "[q",       "za/zb", "a/b/c",                    "aa",           "x/",
+        "/",        "b",     "-",                        "a/a/b",        "y/ab/c/bd",
+    };
+    for (pats) |p| {
+        for (texts) |t| {
+            const want = globBacktrack(t, p);
+            try T.expectEqual(want, globNfa(t, p));
+            try T.expectEqual(want, globCore(t, p));
+        }
+    }
+
+    // Random small patterns and texts over the glob metacharacters.
+    var prng = std.Random.DefaultPrng.init(0x5eed_9106);
+    const r = prng.random();
+    const pat_alpha = "ab/*?[]!^-\\";
+    const text_alpha = "ab/[]*\\-";
+    var pb: [9]u8 = undefined;
+    var tb: [10]u8 = undefined;
+    for (0..30000) |_| {
+        const pl = r.uintLessThan(usize, pb.len + 1);
+        for (pb[0..pl]) |*c| c.* = pat_alpha[r.uintLessThan(usize, pat_alpha.len)];
+        const tl = r.uintLessThan(usize, tb.len + 1);
+        for (tb[0..tl]) |*c| c.* = text_alpha[r.uintLessThan(usize, text_alpha.len)];
+        const want = globBacktrack(tb[0..tl], pb[0..pl]);
+        if (globNfa(tb[0..tl], pb[0..pl]) != want) {
+            std.debug.print("mismatch: pat=\"{s}\" text=\"{s}\" want={}\n", .{ pb[0..pl], tb[0..tl], want });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "FilterEngine: path globs use the path relative to the search root" {
