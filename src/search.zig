@@ -383,6 +383,18 @@ pub const Searcher = struct {
         return self.matchSpan(hay, from);
     }
 
+    /// Can a match contain '\n'? With `-U` only such a pattern makes the
+    /// whole buffer one record (rg's rule); any other is searched by lines.
+    pub fn canMatchNewline(self: *const Searcher) bool {
+        return switch (self.kind) {
+            .never => false,
+            .literal => std.mem.findScalar(u8, self.needle, '\n') != null,
+            .regex => for (self.prog.?.sets) |set| {
+                if (set['\n']) break true;
+            } else false,
+        };
+    }
+
     pub fn spanIterator(self: *const Searcher, gpa: Allocator, hay: []const u8, from: usize) Allocator.Error!SpanIterator {
         var it: SpanIterator = .{
             .searcher = self,
@@ -1026,7 +1038,7 @@ pub fn build(gpa: Allocator, patterns: []const []const u8, o: BuildOptions) Buil
         var n = if (o.fixed)
             try regex.literalNode(arena, src, o.icase)
         else
-            try regex.parse(arena, src, .{ .icase = o.icase, .dot_newline = o.null_data or o.dotall });
+            try regex.parse(arena, src, .{ .icase = o.icase, .dot_newline = o.null_data or o.dotall, .multiline = o.multiline });
         raw_nodes[idx] = n;
         if (o.line) n = try regex.lineWrap(arena, n);
         if (o.word) n = try regex.wordWrap(arena, n);
@@ -1063,7 +1075,11 @@ pub fn build(gpa: Allocator, patterns: []const []const u8, o: BuildOptions) Buil
         s.multi = mp;
         s.multi_exact = exact;
     }
-    if (patterns.len == 1 and s.multi == null) {
+    // Same restriction as MultiLit: the prefilter's line loop splits the
+    // haystack on '\n', which is not a record boundary with -z or -U. With
+    // -z, `foo.bar` never matched the record "foo\nbar" (the literal "foo"
+    // sent only its LINE to the DFA) and `^bar` matched it mid-record.
+    if (patterns.len == 1 and s.multi == null and !o.multiline and !o.null_data) {
         if (try regex.requiredLiteral(arena, root, o.icase)) |lit| {
             if (lit.len >= 3) {
                 const text = try gpa.dupe(u8, lit);
@@ -1680,4 +1696,26 @@ test "findOrNul: regex without required literal, against find on NUL-free lines"
             }
         }
     };
+}
+
+test "build: -z and -U take no line-splitting literal prefilter" {
+    const pa = std.heap.page_allocator;
+    // Without -z/-U the long literal still gets its prefilter.
+    try std.testing.expect((try build(pa, &.{"foo.bar"}, .{})).prefilter != null);
+    const z = try build(pa, &.{"foo.bar"}, .{ .null_data = true });
+    try std.testing.expect(z.prefilter == null);
+    try std.testing.expectEqual(@as(?usize, 0), z.find("foo\nbar", 0));
+    const zb = try build(pa, &.{"^bar"}, .{ .null_data = true });
+    try std.testing.expectEqual(@as(?usize, null), zb.find("foo\nbar", 0));
+    try std.testing.expect((try build(pa, &.{"foo.bar"}, .{ .multiline = true })).prefilter == null);
+}
+
+test "canMatchNewline: what makes -U search the whole buffer as one record" {
+    const pa = std.heap.page_allocator;
+    try std.testing.expect((try build(pa, &.{"fo+\\nbar"}, .{ .multiline = true })).canMatchNewline());
+    try std.testing.expect((try build(pa, &.{"a[^x]b"}, .{ .multiline = true })).canMatchNewline());
+    try std.testing.expect(!(try build(pa, &.{"fo+"}, .{ .multiline = true })).canMatchNewline());
+    try std.testing.expect(!(try build(pa, &.{"a[^x]b"}, .{})).canMatchNewline());
+    try std.testing.expect((try build(pa, &.{"foo\\nbar"}, .{ .multiline = true })).canMatchNewline());
+    try std.testing.expect(!(try build(pa, &.{"foo"}, .{ .multiline = true })).canMatchNewline());
 }
