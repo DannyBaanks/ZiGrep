@@ -2137,11 +2137,108 @@ fn isOperandArg(a: [:0]const u8, operands: []const [:0]const u8) bool {
     return false;
 }
 
+// A query's own "flags" come from a FILE (often written by a model): they are
+// data, so they may only change WHAT matches and HOW it is reported. This is
+// an allow-list on purpose: a deny-list (--exec, --cache) let `--pre CMD`
+// run a command per file and `--setup` edit the agents' config from a
+// queries file. Anything not listed here (actions, commands, engine knobs,
+// per-call budgets, extra pattern or exclude files) is refused; the caller
+// can still put it on the command line, which is theirs.
+
+/// Long flags without a value.
+const batch_long_flags = [_][]const u8{
+    "ignore-case",       "invert-match",       "files-without-match", "files-with-matches",
+    "count",             "count-matches",      "quiet",               "silent",
+    "word-regexp",       "basic-regexp",       "extended-regexp",     "fixed-strings",
+    "line-regexp",       "no-messages",        "no-line-number",      "line-number",
+    "null",              "null-data",          "only-matching",       "smart-case",
+    "multiline",         "multiline-dotall",   "no-multiline",        "stop-on-nonmatch",
+    "passthru",          "text",               "crlf",                "no-crlf",
+    "byte-offset",       "column",             "no-ignore",           "no-default-ignore",
+    "no-hidden",         "no-encoding",        "heading",             "no-heading",
+    "group-by-file",     "vimgrep",            "pretty",              "color",
+    "colour",            "json",               "raw-output",          "provenance",
+    "sort",              "deterministic",
+};
+/// Long flags with a value: `--name=V` or `--name V`.
+const batch_long_valued = [_][]const u8{
+    "after-context", "before-context", "context",      "max-count",
+    "include",       "exclude",        "exclude-dir",  "include-ext",
+    "exclude-ext",   "type",           "type-not",     "max-depth",
+    "max-filesize",  "replace",        "nav",          "befunge",
+    "encoding",
+};
+/// Long flags whose value only comes after `=`.
+const batch_long_eq_only = [_][]const u8{ "json", "color", "binary-files" };
+/// Short flags without a value (they may be clustered: `-iw`).
+const batch_short_flags = "rIEGnsxoSzUbZ0FiyvwclLqHhap";
+/// Short flags with a value: the rest of the cluster or the next token.
+const batch_short_valued = "tmNABC";
+
+fn inFlagList(list: []const []const u8, name: []const u8) bool {
+    for (list) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
+/// The first token of a query's "flags" that is not on the batch allow-list
+/// (walked exactly as parseArgs consumes values), or null if all are allowed.
+fn batchFlagNotAllowed(flags: []const []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < flags.len) : (i += 1) {
+        const f = flags[i];
+        // A bare word would be a path (paths go in "paths"); `--` would turn
+        // the pattern into a path.
+        if (f.len < 2 or f[0] != '-' or std.mem.eql(u8, f, "--")) return f;
+        if (f[1] == '-') {
+            const body = f[2..];
+            const eq = std.mem.indexOfScalar(u8, body, '=');
+            const name = if (eq) |e| body[0..e] else body;
+            if (inFlagList(&batch_long_valued, name)) {
+                if (eq == null) {
+                    // The value is the next token; without one, parseArgs
+                    // would take the batch's own `-e`.
+                    if (i + 1 >= flags.len) return f;
+                    i += 1;
+                }
+                continue;
+            }
+            if (eq == null and inFlagList(&batch_long_flags, name)) continue;
+            if (eq != null and inFlagList(&batch_long_eq_only, name)) continue;
+            return f;
+        }
+        var ci: usize = 1;
+        while (ci < f.len) : (ci += 1) {
+            const c = f[ci];
+            if (std.mem.indexOfScalar(u8, batch_short_valued, c) != null) {
+                if (ci + 1 == f.len) {
+                    if (i + 1 >= flags.len) return f;
+                    i += 1;
+                }
+                break;
+            }
+            if (std.mem.indexOfScalar(u8, batch_short_flags, c) == null) return f;
+        }
+    }
+    return null;
+}
+
+/// The batch's error for a refused per-query flag. The token is data from the
+/// queries file: it is cut and its control bytes replaced before it reaches
+/// stderr or the `error` field.
+fn batchFlagError(arena: Allocator, bad: []const u8) Allocator.Error![]const u8 {
+    const shown = try arena.dupe(u8, bad[0..@min(bad.len, 64)]);
+    for (shown) |*b| {
+        if (b.* < 0x20 or b.* == 0x7f) b.* = '?';
+    }
+    return std.fmt.allocPrint(arena, "'{s}' is not allowed in a query's \"flags\": only flags that change what matches and how it is reported are (actions, commands and per-call options go on the command line)", .{shown});
+}
+
 /// Why a query's own argv cannot run inside a batch, or null if it can.
 fn batchQueryProblem(vo: *const Options, gopts: *const Options) ?[]const u8 {
     if (vo.json_compact != gopts.json_compact) return "the JSON dialect (--json / --json=compact) is per call, not per query";
     if (vo.print_help or vo.print_version or vo.print_type_list) return "informational actions (--help, --version, --type-list) are not queries";
     if (vo.cache) return "--cache is not a query";
+    if (vo.setup or vo.setup_undo) return "--setup is not a query";
     if (vo.exec_cmd != null) return "--exec is not allowed in a batch (its output would break the JSONL stream)";
     if (vo.pattern_files_count > 0 or vo.patterns_count != 1) return "a query has exactly one pattern: use \"pattern\", not -e / -f in \"flags\"";
     if (vo.queries_file != null) return "--queries-file cannot nest";
@@ -2263,6 +2360,11 @@ fn runBatch(
         var problem: ?[]const u8 = null;
         if (npaths == 0) problem = "no paths: give \"paths\" or default paths on the command line (a batch never reads stdin)";
         if (stdin_path) problem = "\"-\" (stdin) is not a path in a batch";
+        // The allow-list runs on the query's own tokens BEFORE they are even
+        // parsed: a flag from the file that is not on it never takes effect.
+        if (problem == null) {
+            if (batchFlagNotAllowed(q.flags)) |bad| problem = try batchFlagError(qa, bad);
+        }
         if (problem == null) {
             var vo: Options = .{};
             if (parseArgs(qa, argv.items, &vo)) |_| {
@@ -4153,4 +4255,110 @@ test "parseArgs: -q wins over -c / -l / -L in any order" {
         _ = try parseArgs(alloc, &args, &opts);
         try std.testing.expectEqual(Mode.count, opts.mode);
     }
+}
+
+test "batchFlagNotAllowed: un lote solo acepta banderas de coincidencia y salida por consulta" {
+    // Refused: actions, commands and per-call options, in any spelling, alone
+    // or after an allowed flag. `--pre` from a queries file used to run a
+    // command per file.
+    const refused = [_][]const []const u8{
+        &.{ "--pre", "touch X" },
+        &.{"--pre=touch X"},
+        &.{ "-i", "--pre", "cat" },
+        &.{ "--pre-glob", "*" },
+        &.{"--pre-glob=*"},
+        &.{"--setup"},
+        &.{"--setup=claude"},
+        &.{ "--setup", "--undo" },
+        &.{ "--exec", "echo" },
+        &.{"--exec=echo {}"},
+        &.{ "--execute", "echo" },
+        &.{ "-X", "echo" },
+        &.{"-iXecho"},
+        &.{"--cache"},
+        &.{"--force"},
+        &.{"--dry-run"},
+        &.{ "--cache-root", "/tmp" },
+        &.{"--cache-no-global"},
+        &.{ "--queries-file", "q.jsonl" },
+        &.{"--spill"},
+        &.{ "--max-results", "1" },
+        &.{"--max-columns=10"},
+        &.{ "-e", "x" },
+        &.{ "-f", "pats.txt" },
+        &.{ "--exclude-from", "list.txt" },
+        &.{ "-j", "4" },
+        &.{"-k"},
+        &.{"--threads=99"},
+        &.{"--help"},
+        &.{"-V"},
+        &.{"--type-list"},
+        &.{"--"},
+        &.{"src"},
+        &.{"-A"}, // value missing: it would swallow the batch's own -e
+        &.{"--include"},
+    };
+    for (refused) |flags| {
+        try std.testing.expect(batchFlagNotAllowed(flags) != null);
+    }
+    // The refused token is the one reported.
+    try std.testing.expectEqualStrings("--pre", batchFlagNotAllowed(&.{ "-i", "--pre", "cat" }).?);
+
+    // Accepted: what changes what matches and how it is reported.
+    const accepted = [_][]const []const u8{
+        &.{},
+        &.{"-i"},
+        &.{"-iw"},
+        &.{ "-n", "-o", "-c" },
+        &.{ "-C", "2" },
+        &.{"-C2"},
+        &.{ "-A", "1", "-B", "1" },
+        &.{ "-m", "3" },
+        &.{"-im3"},
+        &.{ "-t", "zig" },
+        &.{"--type-not=md"},
+        &.{ "--include", "*.zig" },
+        &.{"--exclude=*.md"},
+        &.{ "--max-depth", "2" },
+        &.{"-S"},
+        &.{ "-U", "--multiline-dotall" },
+        &.{"--count-matches"},
+        &.{"--passthru"},
+        &.{ "-F", "-x", "-v", "-l", "-L" },
+        &.{"--json"},
+        &.{"--json=compact"},
+        &.{"--provenance"},
+        &.{"--binary-files=text"},
+        &.{ "--replace", "X" },
+        // A value is data, even when it looks like a flag.
+        &.{ "--include", "--pre" },
+    };
+    for (accepted) |flags| {
+        if (batchFlagNotAllowed(flags)) |bad| {
+            std.debug.print("unexpectedly refused: {s}\n", .{bad});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "batchFlagError: el token del fichero sale recortado y sin bytes de control" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const msg = try batchFlagError(arena.allocator(), "--pre\x1b[31m");
+    try std.testing.expect(std.mem.indexOfScalar(u8, msg, 0x1b) == null);
+    try std.testing.expect(std.mem.startsWith(u8, msg, "'--pre?[31m' is not allowed"));
+}
+
+test "batchQueryProblem: --setup global no corre por consulta" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const g: Options = .{ .json = true };
+    var vo: Options = .{};
+    const a = [_][:0]const u8{ "zgrep", "--json", "--sort", "--setup", "-e", "x", "--", "f" };
+    _ = try parseArgs(arena.allocator(), &a, &vo);
+    try std.testing.expect(batchQueryProblem(&vo, &g) != null);
+    var ok: Options = .{};
+    const b = [_][:0]const u8{ "zgrep", "--json", "--sort", "-i", "-e", "x", "--", "f" };
+    _ = try parseArgs(arena.allocator(), &b, &ok);
+    try std.testing.expect(batchQueryProblem(&ok, &g) == null);
 }
