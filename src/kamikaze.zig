@@ -23,6 +23,7 @@ const platform = @import("platform.zig");
 const io_engine = @import("io_engine.zig");
 const vfs = @import("vfs.zig");
 const Allocator = std.mem.Allocator;
+const linux = std.os.linux;
 const search = @import("search.zig");
 const scan = @import("scan.zig");
 pub const filter = @import("filter.zig");
@@ -50,6 +51,67 @@ pub const DirectoryBatch = struct {
     files: []const vfs.QueuedFile,
     batch_idx: usize,
 };
+
+/// Errors of one run, shared by every worker.
+///
+/// A file or directory that cannot be read is an ERROR, never a silent
+/// "no match": GNU grep prints `grep: PATH: Permission denied` and exits 2.
+/// The streaming paths used to drop `FileScan.err` (and every directory open
+/// failure) on the floor, so `zgrep pat unreadable` answered rc=1 with no
+/// word; only the ordered `--sort` path reported them.
+pub const RunDiag = struct {
+    /// `-s` / `--no-messages`: the per-path diagnostics are not printed (the
+    /// exit status still says 2, as in GNU grep).
+    no_messages: bool = false,
+    /// Same switch as main's `raw_stderr`: escape control bytes in paths
+    /// written to an interactive terminal.
+    raw_stderr: bool = true,
+    /// Any per-file / per-directory error or a stdout write error: exit 2
+    /// (unless `-q` found a match, which wins as in GNU grep).
+    had_error: std.atomic.Value(bool) = .init(false),
+    /// stdout is gone (EPIPE from `| head`) or failing (`> /dev/full`): the
+    /// whole run stops instead of scanning on for nobody.
+    stdout_failed: std.atomic.Value(bool) = .init(false),
+
+    pub fn failed(self: *const RunDiag) bool {
+        return self.had_error.load(.acquire);
+    }
+};
+
+/// `zgrep: PATH: ERRNO` on stderr in one write, the format of main's ordered
+/// path (`writePathError`). Honours `-s`; always records the error.
+fn reportPathError(diag: *RunDiag, gpa: Allocator, path: []const u8, e: linux.E) void {
+    diag.had_error.store(true, .release);
+    if (diag.no_messages) return;
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(gpa);
+    line.appendSlice(gpa, "zgrep: ") catch return omitted();
+    platform.appendTerminalText(&line, gpa, path, diag.raw_stderr) catch return omitted();
+    line.appendSlice(gpa, ": ") catch return omitted();
+    line.appendSlice(gpa, @tagName(e)) catch return omitted();
+    line.append(gpa, '\n') catch return omitted();
+    platform.writeStderrLine(line.items);
+}
+
+fn omitted() void {
+    platform.writeStderrLine("zgrep: path diagnostic omitted (out of memory)\n");
+}
+
+/// Writes to stdout; on failure stops the run. A closed pipe (`| head -1`)
+/// ends it quietly, like a grep killed by SIGPIPE would; any other failure
+/// (`> /dev/full`) is reported once and makes the exit status 2.
+fn writeOut(io: std.Io, diag: *RunDiag, pool: ?*WorkPool, bytes: []const u8) void {
+    if (diag.stdout_failed.load(.acquire)) return;
+    if (platform.writeStdout(io, bytes)) return;
+    if (pool) |p| p.abort();
+    if (diag.stdout_failed.swap(true, .acq_rel)) return;
+    const e = platform.lastStdoutError();
+    if (e == .PIPE) return;
+    diag.had_error.store(true, .release);
+    var buf: [64]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "zgrep: write: {s}\n", .{@tagName(e)}) catch "zgrep: write error\n";
+    platform.writeStderrLine(line);
+}
 
 /// Alias to FilterEngine for configuration.
 pub const ScoutConfig = FilterEngine;
@@ -277,6 +339,7 @@ pub const KamikazeContext = struct {
     scan_config: scan.ScanConfig = .{},
     found: *std.atomic.Value(bool),
     stats: *KamikazeStats,
+    diag: *RunDiag,
     out_mutex: SpinLock = .{},
     stats_mutex: SpinLock = .{},
     use_uring: bool = false,
@@ -293,8 +356,26 @@ pub const KamikazeContext = struct {
     max_filesize: usize = 0,
 };
 
-fn flushToStdout(io: std.Io, bytes: []const u8) void {
-    _ = platform.writeStdout(io, bytes);
+/// Callers hold `out_mutex`.
+fn flushToStdout(ctx: *KamikazeContext, bytes: []const u8) void {
+    writeOut(ctx.io, ctx.diag, ctx.pool, bytes);
+}
+
+/// A per-file / per-directory error from a worker. Taken under `out_mutex`
+/// so a diagnostic never lands in the middle of a flush.
+fn reportError(ctx: *KamikazeContext, path: []const u8, e: linux.E) void {
+    ctx.out_mutex.lock();
+    defer ctx.out_mutex.unlock();
+    reportPathError(ctx.diag, ctx.gpa, path, e);
+}
+
+/// Same, for a file of a batch whose path still has to be built.
+fn reportBatchFileError(ctx: *KamikazeContext, dir_path: []const u8, name: []const u8, e: linux.E) void {
+    var buf: [platform.path_max]u8 = undefined;
+    if (formatPathBuf(&buf, dir_path, name)) |p| return reportError(ctx, p, e);
+    const heap = joinPathSentinel(ctx.gpa, dir_path, name) catch return reportError(ctx, name, e);
+    defer ctx.gpa.free(heap);
+    reportError(ctx, heap, e);
 }
 
 fn scoutDirConcurrent(
@@ -313,7 +394,11 @@ fn scoutDirConcurrent(
         ctx.stats_mutex.unlock();
     }
 
-    var stream = vfs.DirStream.openWithPolicy(ctx.io, dir, open_policy) catch return;
+    var open_why: linux.E = .SUCCESS;
+    var stream = vfs.DirStream.openWithPolicyWhy(ctx.io, dir, open_policy, &open_why) catch {
+        reportError(ctx, dir, open_why);
+        return;
+    };
     defer stream.close();
 
     // Pass 1 applies every filter except the ignore files and notes which
@@ -344,7 +429,10 @@ fn scoutDirConcurrent(
         if (ctx.mode == .quiet and ctx.found.load(.acquire)) break;
         if (ctx.pool.aborted.load(.acquire)) break;
 
-        const maybe_entry = stream.next() catch break;
+        const maybe_entry = stream.next() catch {
+            reportError(ctx, dir, .IO);
+            break;
+        };
         const entry = maybe_entry orelse break;
         const metadata = stream.statEntry(entry.name, false) orelse continue;
         const kind = metadata.kind;
@@ -468,6 +556,9 @@ fn scanBatch(
                 local_bytes += res.bytes_scanned;
                 local_matched_files += res.matched_files;
                 local_matched_lines += res.matched_lines;
+                for (res.errs, 0..) |maybe_e, k| {
+                    if (maybe_e) |e| reportBatchFileError(ctx, batch.dir_path, slice[k].name, e);
+                }
                 if (res.found) {
                     ctx.found.store(true, .release);
                     if (ctx.mode == .quiet) {
@@ -485,11 +576,16 @@ fn scanBatch(
     var path_buf: [platform.path_max]u8 = undefined;
     for (batch.files[start_idx..]) |file_task| {
         if (ctx.mode == .quiet and ctx.found.load(.acquire)) break;
+        // stdout failed (or -q hit): nobody wants the rest of the batch.
+        if (ctx.pool.aborted.load(.acquire)) break;
 
         const stack_path = formatPathBuf(&path_buf, batch.dir_path, file_task.name);
         var heap_path: ?[:0]const u8 = null;
         const full_path: [:0]const u8 = stack_path orelse blk: {
-            heap_path = joinPathSentinel(ctx.gpa, batch.dir_path, file_task.name) catch continue;
+            heap_path = joinPathSentinel(ctx.gpa, batch.dir_path, file_task.name) catch {
+                reportError(ctx, file_task.name, .NOMEM);
+                continue;
+            };
             break :blk heap_path.?;
         };
         defer if (heap_path) |hp| ctx.gpa.free(hp);
@@ -515,6 +611,7 @@ fn scanBatch(
         // salir, porque romperia el stream JSONL (cazado por el diferencial
         // texto<->json de M1: linea "--" en medio de los eventos).
         if (ctx.context_mode and !ctx.scan_config.json) scan.insertGroupSeparator(local_out, ctx.gpa, before_len);
+        if (res.err) |e| reportError(ctx, full_path, e);
         local_files += 1;
         local_bytes += res.bytes;
         const is_hit = if (ctx.mode == .files_without_match) !res.matched else res.matched;
@@ -535,9 +632,9 @@ fn scanBatch(
         // `--` separates context groups in TEXT only: in --json it is a
         // non-event line in the JSONL stream (bug of M1 caught in M5; the
         // micro path and the ordered path already guarded it).
-        if (ctx.context_mode and ctx.context_emitted and !ctx.scan_config.json) flushToStdout(ctx.io, "--\n");
+        if (ctx.context_mode and ctx.context_emitted and !ctx.scan_config.json) flushToStdout(ctx, "--\n");
         if (local_out.items.len > 0) ctx.context_emitted = true;
-        flushToStdout(ctx.io, local_out.items);
+        flushToStdout(ctx, local_out.items);
         local_out.clearRetainingCapacity();
     }
 
@@ -659,6 +756,7 @@ fn tryQuickTreeScan(
     stats: *KamikazeStats,
     max_depth: usize,
     max_filesize: usize,
+    diag: *RunDiag,
 ) ?bool {
     var arena_inst = std.heap.ArenaAllocator.init(gpa);
     defer arena_inst.deinit();
@@ -682,6 +780,14 @@ fn tryQuickTreeScan(
         policy: vfs.OpenPolicy,
     };
     var files: std.ArrayList(PathFile) = .empty;
+    // Directories that could not be opened. Reported only once the fast path
+    // commits: if the tree turns out too big, the swarm walks it again and
+    // reports them itself, so they must not be printed twice.
+    const DirError = struct {
+        path: [:0]const u8,
+        err: linux.E,
+    };
+    var dir_errors: std.ArrayList(DirError) = .empty;
 
     // --- Phase 1: collect the candidate files ------------------------------
     // Every candidate is measured *before* a single byte is read: the budget
@@ -689,7 +795,11 @@ fn tryQuickTreeScan(
     // without any wasted I/O.
     while (dir_queue.items.len > 0) {
         const task = dir_queue.pop().?;
-        var stream = vfs.DirStream.openWithPolicy(io, task.path, task.policy) catch continue;
+        var open_why: linux.E = .SUCCESS;
+        var stream = vfs.DirStream.openWithPolicyWhy(io, task.path, task.policy, &open_why) catch {
+            dir_errors.append(arena, .{ .path = task.path, .err = open_why }) catch return null;
+            continue;
+        };
         defer stream.close();
 
         dirs_visited += 1;
@@ -763,6 +873,8 @@ fn tryQuickTreeScan(
 
     // --- Phase 2: scan on the calling thread -------------------------------
     // Micro-tree verified: scan sequentially on the calling thread!
+    for (dir_errors.items) |de| reportPathError(diag, gpa, de.path, de.err);
+
     const scratch = gpa.alloc(u8, 256 * 1024) catch null;
     defer if (scratch) |s| gpa.free(s);
 
@@ -790,6 +902,7 @@ fn tryQuickTreeScan(
             null, // el camino ordenado (`--sort`) no tiene muestra de motor
         );
         if (context_mode and !scan_config.json) scan.insertGroupSeparator(&local_out, gpa, before_len);
+        if (res.err) |e| reportPathError(diag, gpa, file_task.path, e);
 
         stats.files_scanned += 1;
         stats.bytes_scanned += res.bytes;
@@ -803,7 +916,7 @@ fn tryQuickTreeScan(
     }
 
     if (local_out.items.len > 0 and mode != .quiet) {
-        flushToStdout(io, local_out.items);
+        writeOut(io, diag, null, local_out.items);
     }
 
     return matched_any;
@@ -920,6 +1033,7 @@ pub fn runKamikazePipeline(
     engine_state: ?*io_engine.State,
     max_depth: usize,
     max_filesize: usize,
+    diag: *RunDiag,
 ) !bool {
     const probe_early = mode == .quiet and !scan_config.invert and nav_plan.len == 0;
 
@@ -944,7 +1058,7 @@ pub fn runKamikazePipeline(
                         .expected_identity = info.identity,
                         .follow_final_symlink = true,
                     };
-                    if (tryQuickTreeScan(io, gpa, searcher, root, root_policy, filter_engine, mode, binary, show_path, scan_config, micro_max_bytes, stats, max_depth, max_filesize)) |matched| {
+                    if (tryQuickTreeScan(io, gpa, searcher, root, root_policy, filter_engine, mode, binary, show_path, scan_config, micro_max_bytes, stats, max_depth, max_filesize, diag)) |matched| {
                         stats.micro_path = true;
                         return matched;
                     }
@@ -980,6 +1094,7 @@ pub fn runKamikazePipeline(
         .scan_config = scan_config,
         .found = &found,
         .stats = stats,
+        .diag = diag,
         .use_uring = use_uring,
         .io_engine_mode = io_engine_mode,
         .engine = engine_state,
@@ -1121,4 +1236,70 @@ test "WorkPool lifecycle and termination" {
 
     // Now all queues are empty and everything in flight is finished
     try std.testing.expect(pool.isDone());
+}
+
+test "an unreadable file or directory is an error (exit 2), never a silent no-match" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    // root reads everything: the permission bits cannot fail an open there.
+    if (linux.geteuid() == 0) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok.txt", .data = "hay\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "locked.txt", .data = "hay\n" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try std.fmt.bufPrintZ(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const locked_file = try std.fmt.bufPrintZ(&file_buf, "{s}/locked.txt", .{root});
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const locked_dir = try std.fmt.bufPrintZ(&dir_buf, "{s}/locked_dir", .{root});
+
+    const searcher = Searcher.init("needle", .auto);
+    const roots = [_][:0]const u8{root};
+
+    const Run = struct {
+        fn once(force_swarm: bool, threads: usize, rs: []const [:0]const u8, s: *const Searcher) !bool {
+            var fe = FilterEngine.init(std.testing.allocator);
+            defer fe.deinit();
+            fe.no_ignore = true;
+            fe.use_defaults = false;
+            var stats: KamikazeStats = .{};
+            var diag: RunDiag = .{ .no_messages = true };
+            // "needle" is in no file: nothing reaches stdout (the test
+            // runner's protocol channel).
+            const matched = try runKamikazePipeline(std.testing.io, std.testing.allocator, s, rs, &fe, .{}, .lines, false, true, .{}, threads, &stats, false, force_swarm, 2 * 1024 * 1024, .sync, null, 0, 0, &diag);
+            try std.testing.expect(!matched);
+            return diag.failed();
+        }
+    };
+
+    // Everything readable: no error on any path.
+    for ([_]bool{ false, true }) |fs| try std.testing.expect(!try Run.once(fs, 2, &roots, &searcher));
+
+    // An unreadable file: the micro path, the swarm and a lone worker all
+    // report it (it used to be dropped: rc 1, no message).
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(linux.AT.FDCWD, locked_file, 0)));
+    defer _ = linux.fchmodat(linux.AT.FDCWD, locked_file, 0o644);
+    try std.testing.expect(try Run.once(false, 2, &roots, &searcher));
+    try std.testing.expect(try Run.once(true, 2, &roots, &searcher));
+    try std.testing.expect(try Run.once(true, 1, &roots, &searcher));
+    _ = linux.fchmodat(linux.AT.FDCWD, locked_file, 0o644);
+
+    // An unreadable directory: same.
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, locked_dir, 0)));
+    defer _ = linux.fchmodat(linux.AT.FDCWD, locked_dir, 0o755);
+    try std.testing.expect(try Run.once(false, 2, &roots, &searcher));
+    try std.testing.expect(try Run.once(true, 2, &roots, &searcher));
+}
+
+test "stdout errno: a closed pipe is told apart from a real write error" {
+    const saved = platform.stdout_errno.load(.acquire);
+    defer platform.stdout_errno.store(saved, .release);
+    platform.stdout_errno.store(0, .release);
+    try std.testing.expectEqual(linux.E.IO, platform.lastStdoutError());
+    platform.stdout_errno.store(@intFromEnum(linux.E.PIPE), .release);
+    try std.testing.expectEqual(linux.E.PIPE, platform.lastStdoutError());
+    platform.stdout_errno.store(@intFromEnum(linux.E.NOSPC), .release);
+    try std.testing.expectEqual(linux.E.NOSPC, platform.lastStdoutError());
 }

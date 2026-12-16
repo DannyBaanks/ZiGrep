@@ -2866,6 +2866,10 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             .binary_report = binaryReport(opts.binary_files),
         };
 
+        var run_diag: kamikaze.RunDiag = .{
+            .no_messages = opts.no_messages,
+            .raw_stderr = raw_stderr,
+        };
         const matched = kamikaze.runKamikazePipeline(
             init.io,
             gpa,
@@ -2886,6 +2890,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             &engine_state,
             opts.max_depth,
             opts.max_filesize,
+            &run_diag,
         ) catch |err| {
             std.debug.print("zgrep: kamikaze failed: {s}\n", .{@errorName(err)});
             return 2;
@@ -2923,7 +2928,9 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
         // `zgrep -q pat present missing` is 0, not 2. --exec also runs in
         // quiet mode but keeps "any error is 2".
         if (matched and opts.mode == .quiet and opts.exec_cmd == null) return 0;
-        if (had_error) return 2;
+        // A file or directory the swarm could not read, or a failed write to
+        // stdout, is exit 2 like GNU grep (it used to be a silent 0/1).
+        if (had_error or run_diag.failed()) return 2;
         if (matched) return 0;
         return 1;
     }
@@ -3181,7 +3188,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     var stats_matched_lines: usize = 0;
     for (slots, 0..) |*s, i| {
         if (s.err) |e| {
-            writePathError(gpa, ctx.files[i], eName(e), raw_stderr);
+            if (!opts.no_messages) writePathError(gpa, ctx.files[i], eName(e), raw_stderr);
             stats_err += 1;
         } else if (s.done) {
             stats_files += 1;

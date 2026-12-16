@@ -161,6 +161,23 @@ pub fn writeStderrLine(bytes: []const u8) void {
     std.debug.print("{s}", .{bytes});
 }
 
+/// Why the last failed stdout write failed (an errno, `.SUCCESS` while no
+/// write has failed). The swarm reads it right after a `false` from
+/// `writeStdout` to tell a closed pipe (`| head`: stop quietly) from a real
+/// error (`> /dev/full`: report it, exit 2).
+pub var stdout_errno: std.atomic.Value(u16) = .init(0);
+
+/// The errno of the last failed stdout write (`.IO` when the failure had no
+/// errno, e.g. an interposed sink that ran out of memory).
+pub fn lastStdoutError() linux.E {
+    const raw = stdout_errno.load(.acquire);
+    return if (raw == 0) .IO else @enumFromInt(raw);
+}
+
+fn noteStdoutError(e: linux.E) void {
+    stdout_errno.store(@intFromEnum(e), .release);
+}
+
 pub fn writeStdoutRaw(io: std.Io, bytes: []const u8) bool {
     if (builtin.os.tag == .linux) {
         var offset: usize = 0;
@@ -168,13 +185,20 @@ pub fn writeStdoutRaw(io: std.Io, bytes: []const u8) bool {
             const result = linux.write(linux.STDOUT_FILENO, bytes.ptr + offset, bytes.len - offset);
             const err = linux.errno(result);
             if (err == .INTR) continue;
-            if (err != .SUCCESS or result == 0) return false;
+            if (err != .SUCCESS or result == 0) {
+                noteStdoutError(if (err != .SUCCESS) err else .IO);
+                return false;
+            }
             offset += result;
         }
         return true;
     }
 
-    std.Io.File.stdout().writeStreamingAll(io, bytes) catch return false;
+    std.Io.File.stdout().writeStreamingAll(io, bytes) catch |err| {
+        const any_err: anyerror = err;
+        noteStdoutError(if (any_err == error.BrokenPipe) .PIPE else .IO);
+        return false;
+    };
     return true;
 }
 
