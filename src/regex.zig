@@ -51,6 +51,11 @@ pub const Node = union(enum) {
     /// `\<` / `\>` (GNU grep, rg): start / end of a word.
     ws,
     we,
+    /// `-w` edges (GNU grep): `wl` holds where the byte before is not a word
+    /// byte (or at a line start), `wr` where the byte after is not one (or
+    /// at a line end). Zero-width, so the separators stay out of the match.
+    wl,
+    wr,
     cat: []*Node,
     alt: []*Node,
     rep: struct { child: *Node, min: u32, max: u32 },
@@ -374,17 +379,13 @@ pub fn literalNode(arena: Allocator, text: []const u8, icase: bool) CompileError
     return p.newNode(.{ .cat = items.items });
 }
 
-fn nonWordSet() Set {
-    var s: Set = @splat(true);
-    for (0..256) |k| {
-        const b: u8 = @intCast(k);
-        if (std.ascii.isAlphanumeric(b) or b == '_') s[k] = false;
-    }
-    s['\n'] = false;
-    return s;
-}
-
-/// Wraps `inner` so it only matches as a whole word (`grep -w`).
+/// Wraps `inner` so it only matches as a whole word (`grep -w`): zero-width
+/// edges `wl P wr`. It used to be `(^|\W)P($|\W)`, which put the separator
+/// bytes INSIDE the match: `-w -o 'fo+'` on "foo foo,foo" printed "foo " and
+/// ",foo", and the wrong spans reached -b, --vimgrep, --json, --color,
+/// --count-matches and --replace. As assertions, every start is tried and
+/// the separators stay out, so `fo+` on "foofoo foo" finds the last "foo"
+/// (GNU grep's retry at later starts).
 pub fn wordWrap(arena: Allocator, inner: *Node) CompileError!*Node {
     const mk = struct {
         fn n(a: Allocator, v: Node) CompileError!*Node {
@@ -393,24 +394,13 @@ pub fn wordWrap(arena: Allocator, inner: *Node) CompileError!*Node {
             return p;
         }
     }.n;
-    const nw = try mk(arena, .{ .set = nonWordSet() });
-    const bol = try mk(arena, .bol);
-    const eol = try mk(arena, .eol);
-    const left_alts = try arena.alloc(*Node, 2);
-    left_alts[0] = bol;
-    left_alts[1] = nw;
-    const right_alts = try arena.alloc(*Node, 2);
-    right_alts[0] = eol;
-    right_alts[1] = nw;
-    const left = try mk(arena, .{ .alt = left_alts });
-    const right = try mk(arena, .{ .alt = right_alts });
     var items: std.ArrayList(*Node) = .empty;
-    try items.append(arena, left);
+    try items.append(arena, try mk(arena, .wl));
     switch (inner.*) {
         .cat => |kids| try items.appendSlice(arena, kids),
         else => try items.append(arena, inner),
     }
-    try items.append(arena, right);
+    try items.append(arena, try mk(arena, .wr));
     return mk(arena, .{ .cat = items.items });
 }
 
@@ -533,7 +523,7 @@ fn litByte(s: Set, icase: bool) ?u8 {
 // NFA program
 // ---------------------------------------------------------------------------
 
-const Kind = enum(u8) { set, split, bol, eol, wb, nwb, ws, we, match };
+const Kind = enum(u8) { set, split, bol, eol, wb, nwb, ws, we, wl, wr, match };
 
 /// Does a word assertion hold between a byte of class `prev_word` and the
 /// next one, `next_word`? (Line edges count as non-word.)
@@ -543,12 +533,14 @@ fn wordAssert(kind: Kind, prev_word: bool, next_word: bool) bool {
         .nwb => prev_word == next_word,
         .ws => !prev_word and next_word,
         .we => prev_word and !next_word,
+        .wl => !prev_word,
+        .wr => !next_word,
         else => unreachable,
     };
 }
 
 fn isWordAssert(kind: Kind) bool {
-    return kind == .wb or kind == .nwb or kind == .ws or kind == .we;
+    return kind == .wb or kind == .nwb or kind == .ws or kind == .we or kind == .wl or kind == .wr;
 }
 
 const NNode = struct {
@@ -599,6 +591,8 @@ const Builder = struct {
             .nwb => return self.add(.{ .kind = .nwb, .out = next }),
             .ws => return self.add(.{ .kind = .ws, .out = next }),
             .we => return self.add(.{ .kind = .we, .out = next }),
+            .wl => return self.add(.{ .kind = .wl, .out = next }),
+            .wr => return self.add(.{ .kind = .wr, .out = next }),
             .cat => |kids| {
                 var cur = next;
                 var k = kids.len;
@@ -752,7 +746,7 @@ pub const Dfa = struct {
                     span_in_offsets[@as(usize, n.out) + 1] += 1;
                     span_in_offsets[@as(usize, n.out1) + 1] += 1;
                 },
-                .bol, .eol, .wb, .nwb, .ws, .we => {
+                .bol, .eol, .wb, .nwb, .ws, .we, .wl, .wr => {
                     span_in_offsets[@as(usize, n.out) + 1] += 1;
                 },
                 .set, .match => {},
@@ -774,7 +768,7 @@ pub const Dfa = struct {
                     span_in_nodes[span_values[out1]] = @intCast(parent_idx);
                     span_values[out1] += 1;
                 },
-                .bol, .eol, .wb, .nwb, .ws, .we => {
+                .bol, .eol, .wb, .nwb, .ws, .we, .wl, .wr => {
                     const out: usize = n.out;
                     span_in_nodes[span_values[out]] = @intCast(parent_idx);
                     span_values[out] += 1;
@@ -877,7 +871,17 @@ pub const Dfa = struct {
                 // cannot be resolved while building the state (the byte that
                 // settles it has not been consumed yet), so `step` resolves it
                 // on the next byte.
-                .wb, .nwb, .ws, .we => try self.work.append(self.gpa, id),
+                // At a line start the byte before is "non-word" by
+                // definition, so the -w left edge already holds: resolving it
+                // here lets a `^` right after it (`-w '^foo'`, `-w -x`) still
+                // see `at_bol`. Kept unresolved, `seedAfterAssert` drops that
+                // `^`, which cannot hold BETWEEN two bytes.
+                .wl => if (at_bol) {
+                    try self.stack.append(self.gpa, n.out);
+                } else {
+                    try self.work.append(self.gpa, id);
+                },
+                .wb, .nwb, .ws, .we, .wr => try self.work.append(self.gpa, id),
                 .match => try self.work.append(self.gpa, id),
             }
         }
@@ -1250,7 +1254,7 @@ pub const Dfa = struct {
                     try st.append(self.gpa, n.out1);
                     try st.append(self.gpa, n.out);
                 },
-                .wb, .nwb, .ws, .we => if (wordAssert(n.kind, prev_word, next_word)) {
+                .wb, .nwb, .ws, .we, .wl, .wr => if (wordAssert(n.kind, prev_word, next_word)) {
                     try st.append(self.gpa, n.out);
                 },
                 .eol => if (at_end) try st.append(self.gpa, n.out),
@@ -1283,7 +1287,7 @@ pub const Dfa = struct {
                     try st.append(self.gpa, n.out1);
                     try st.append(self.gpa, n.out);
                 },
-                .wb, .nwb, .ws, .we => if (wordAssert(n.kind, prev_word, next_word)) {
+                .wb, .nwb, .ws, .we, .wl, .wr => if (wordAssert(n.kind, prev_word, next_word)) {
                     try st.append(self.gpa, n.out);
                 },
                 .match, .bol, .eol => {},
@@ -1383,7 +1387,7 @@ pub const Dfa = struct {
                         .split => true,
                         .bol => at_bol,
                         .eol => at_eol,
-                        .wb, .nwb, .ws, .we => wordAssert(kind, prev_word, next_word),
+                        .wb, .nwb, .ws, .we, .wl, .wr => wordAssert(kind, prev_word, next_word),
                         .set, .match => false,
                     };
                     if (!holds) continue;
@@ -1744,4 +1748,44 @@ test "regex: zero-width walks past 64 nodes (nested counted repeats of \\b)" {
     // accepts "-", so the longest span from 0 can only be "C".
     const t = (try testSpan("(((( |[^ -]|\\b)+)+){2,3}){2,3}", "C-")).?;
     try std.testing.expectEqual(@as(usize, 1), t.end);
+}
+
+/// Every non-overlapping span of `pattern` wrapped for `-w`, as "start-end".
+fn testWordSpans(pattern: []const u8, line: []const u8, buf: []u8) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const root = try wordWrap(arena.allocator(), try parse(arena.allocator(), pattern, plain));
+    const prog = try compile(std.heap.page_allocator, root);
+    const d = try Dfa.create(std.heap.page_allocator, prog);
+    defer d.deinit();
+    var w: std.Io.Writer = .fixed(buf);
+    var from: usize = 0;
+    while (from <= line.len) {
+        const m = d.nextMatch(line, from, line.len) orelse break;
+        try w.print("{d}-{d} ", .{ m.start, m.end });
+        from = if (m.end > m.start) m.end else m.start + 1;
+    }
+    return w.buffered();
+}
+
+test "regex: -w edges are zero-width (the separators stay out of the span)" {
+    var buf: [256]u8 = undefined;
+    // `(^|\W)P($|\W)` used to give "0-4 7-11" here: "foo " and ",foo".
+    try std.testing.expectEqualStrings("0-3 4-7 8-11 ", try testWordSpans("fo+", "foo foo,foo bar", &buf));
+    // GNU grep retries later starts: the first "foo" of "foofoo" fails the
+    // right edge and the second fails the left one; the last word answers.
+    try std.testing.expectEqualStrings("7-10 ", try testWordSpans("fo+", "foofoo foo", &buf));
+    // ... and shorter ends at the same start: "abc" fails, "ab" is a word.
+    try std.testing.expectEqualStrings("0-2 ", try testWordSpans("abc?", "ab", &buf));
+    try std.testing.expectEqualStrings("5-7 ", try testWordSpans("abc?", "abcd ab", &buf));
+    // Several alternatives (what several -e / -F patterns compile to).
+    try std.testing.expectEqualStrings("0-3 11-14 ", try testWordSpans("foo|bar", "foo foobar bar", &buf));
+    // A `^` / `$` right next to the edges still works (`-w '^foo'`, `-w -x`).
+    try std.testing.expectEqualStrings("0-3 ", try testWordSpans("^foo", "foo foo", &buf));
+    try std.testing.expectEqualStrings("4-7 ", try testWordSpans("foo$", "foo foo", &buf));
+    try std.testing.expect(try testMatch("^foo", "foo bar", .{ .word = true }));
+    try std.testing.expect(!try testMatch("^foo", "xfoo bar", .{ .word = true }));
+    try std.testing.expect(try testMatch("^foo$", "foo", .{ .word = true }));
+    try std.testing.expect(try testMatch("fo+", "foofoo foo", .{ .word = true }));
+    try std.testing.expect(!try testMatch("fo+", "foofoo xfoo", .{ .word = true }));
 }
