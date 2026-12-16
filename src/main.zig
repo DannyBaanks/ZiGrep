@@ -2249,7 +2249,7 @@ fn batchFlagError(arena: Allocator, bad: []const u8) Allocator.Error![]const u8 
     for (shown) |*b| {
         if (b.* < 0x20 or b.* == 0x7f) b.* = '?';
     }
-    return std.fmt.allocPrint(arena, "'{s}' is not allowed in a query's \"flags\": only flags that change what matches and how it is reported are (actions, commands and per-call options go on the command line)", .{shown});
+    return std.fmt.allocPrint(arena, "'{s}' is not allowed in a query's \"flags\": only flags that change what matches and how it is reported are (actions, commands and options that apply per call go on the command line)", .{shown});
 }
 
 /// Why a query's own argv cannot run inside a batch, or null if it can.
