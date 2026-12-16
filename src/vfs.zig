@@ -59,6 +59,16 @@ pub const Error = error{
     ReadFailed,
 };
 
+fn mapOpenError(err: anyerror) std.os.linux.E {
+    return switch (err) {
+        error.AccessDenied, error.PermissionDenied => .ACCES,
+        error.FileNotFound => .NOENT,
+        error.NotDir => .NOTDIR,
+        error.SystemResources => .NOMEM,
+        else => .IO,
+    };
+}
+
 fn normalizedDriveRoot(path: []const u8, buffer: *[5:0]u8) ?[:0]const u8 {
     if (builtin.os.tag != .windows or path.len != 3 or path[1] != ':' or (path[2] != '\\' and path[2] != '/')) {
         return null;
@@ -105,6 +115,14 @@ pub const DirStream = struct {
     }
 
     pub fn openWithPolicy(io: std.Io, path: [:0]const u8, policy: OpenPolicy) Error!DirStream {
+        var why: std.os.linux.E = .SUCCESS;
+        return openWithPolicyWhy(io, path, policy, &why);
+    }
+
+    /// `openWithPolicy` that also says WHY the open failed (`why`, an errno),
+    /// so the walkers can report `zgrep: DIR: ACCES` like the files do
+    /// instead of skipping an unreadable directory without a word.
+    pub fn openWithPolicyWhy(io: std.Io, path: [:0]const u8, policy: OpenPolicy, why: *std.os.linux.E) Error!DirStream {
         if (builtin.os.tag == .linux) {
             const linux = std.os.linux;
             const rc = linux.openat(linux.AT.FDCWD, path, .{
@@ -112,10 +130,16 @@ pub const DirStream = struct {
                 .CLOEXEC = true,
                 .NOFOLLOW = policy.expected_identity != null and !policy.follow_final_symlink,
             }, 0);
-            if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
+            const e = linux.errno(rc);
+            if (e != .SUCCESS) {
+                why.* = e;
+                return error.OpenFailed;
+            }
             const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
             if (!openedIdentityMatches(fd, policy)) {
                 _ = linux.close(fd);
+                // Same verdict as a file whose identity changed (scan.zig).
+                why.* = .ACCES;
                 return error.OpenFailed;
             }
             return .{ .io = io, .state = .{ .linux = .{ .fd = fd } } };
@@ -123,11 +147,17 @@ pub const DirStream = struct {
 
         // Identities are currently produced only by the Linux statx path, so
         // a non-null value here cannot be verified safely on another host.
-        if (policy.expected_identity != null) return error.OpenFailed;
+        if (policy.expected_identity != null) {
+            why.* = .ACCES;
+            return error.OpenFailed;
+        }
 
         var root_buffer: [5:0]u8 = undefined;
         const open_path = normalizedDriveRoot(path, &root_buffer) orelse path;
-        const dir = std.Io.Dir.cwd().openDir(io, open_path, .{ .iterate = true }) catch return error.OpenFailed;
+        const dir = std.Io.Dir.cwd().openDir(io, open_path, .{ .iterate = true }) catch |err| {
+            why.* = mapOpenError(err);
+            return error.OpenFailed;
+        };
         return .{
             .io = io,
             .state = .{ .portable = .{

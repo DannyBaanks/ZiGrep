@@ -114,21 +114,28 @@ pub const UringScanner = struct {
             const file_task = files[i];
             const fname = file_task.name;
             const p_buf = &self.path_storage[i];
-            const full_p: [:0]const u8 = kamikaze.formatPathBuf(p_buf, dir_path, fname) orelse continue;
+            const full_p: [:0]const u8 = kamikaze.formatPathBuf(p_buf, dir_path, fname) orelse {
+                result.errs[i] = .NAMETOOLONG;
+                continue;
+            };
             self.path_slices[i] = full_p;
 
             const rc = linux.openat(linux.AT.FDCWD, full_p, .{
                 .CLOEXEC = true,
                 .NOFOLLOW = file_task.policy.expected_identity != null and !file_task.policy.follow_final_symlink,
             }, 0);
-            if (linux.errno(rc) != .SUCCESS) {
+            const open_err = linux.errno(rc);
+            if (open_err != .SUCCESS) {
                 self.open_fds[i] = -1;
+                result.errs[i] = open_err;
                 continue;
             }
             const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
             if (!vfs.openedIdentityMatches(fd, file_task.policy)) {
                 _ = linux.close(fd);
                 self.open_fds[i] = -1;
+                // Same verdict as the synchronous path (scan.zig).
+                result.errs[i] = .ACCES;
                 continue;
             }
             self.open_fds[i] = fd;
@@ -136,6 +143,7 @@ pub const UringScanner = struct {
             _ = self.ring.read(@intCast(i), fd, .{ .buffer = self.buffers[i][0..] }, 0) catch {
                 _ = linux.close(fd);
                 self.open_fds[i] = -1;
+                result.errs[i] = .IO;
                 continue;
             };
             submitted += 1;
@@ -166,7 +174,10 @@ pub const UringScanner = struct {
 
                 const path = self.path_slices[slot_idx];
                 const bytes_read = cqes[cqe_idx].res;
-                if (bytes_read < 0) continue; // read error
+                if (bytes_read < 0) {
+                    result.errs[slot_idx] = @enumFromInt(@as(u16, @intCast(-bytes_read)));
+                    continue;
+                }
                 const n: usize = @intCast(bytes_read);
                 const before_len = out.items.len;
 
@@ -180,6 +191,7 @@ pub const UringScanner = struct {
                     // anillo y se descartaba el resto: --stats mentía a la baja
                     // justo en frío, que es donde se usa el uring.
                     const fs = scan.scanFileVerified(io, gpa, searcher, path, files[slot_idx].policy, show_path, mode, binary, config, out, null, null);
+                    result.errs[slot_idx] = fs.err;
                     if (context_mode and !config.json) scan.insertGroupSeparator(out, gpa, before_len);
                     result.bytes_scanned += fs.bytes;
                     const is_hit = if (mode == .files_without_match) !fs.matched else fs.matched;
@@ -198,7 +210,10 @@ pub const UringScanner = struct {
                     const data = self.buffers[slot_idx][0..n];
                     // Same rule as the synchronous path (scan.searchBytes);
                     // this copy used to ignore --null-data and --encoding.
-                    const ts = scan.searchBytes(gpa, data, searcher, path, show_path, mode, binary, config, out) catch continue;
+                    const ts = scan.searchBytes(gpa, data, searcher, path, show_path, mode, binary, config, out) catch {
+                        result.errs[slot_idx] = .NOMEM;
+                        continue;
+                    };
                     result.bytes_scanned += ts.searched;
                     fs.matched = ts.br.matched;
                     fs.lines = ts.br.lines;
@@ -206,7 +221,10 @@ pub const UringScanner = struct {
                     fs.binary = ts.binary;
                 }
                 const fdata = self.buffers[slot_idx][0..n];
-                if (scan.finishFile(out, gpa, path, show_path, mode, fs, config, before_len, fdata, if (scan.bomFor(fdata, config) != null) .file_utf16 else .file, .path)) |e| fs.err = e;
+                if (scan.finishFile(out, gpa, path, show_path, mode, fs, config, before_len, fdata, if (scan.bomFor(fdata, config) != null) .file_utf16 else .file, .path)) |e| {
+                    fs.err = e;
+                    result.errs[slot_idx] = e;
+                }
                 if (context_mode and !config.json) scan.insertGroupSeparator(out, gpa, before_len);
 
                 const is_hit = if (mode == .files_without_match) !fs.matched else fs.matched;

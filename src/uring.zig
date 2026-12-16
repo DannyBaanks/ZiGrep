@@ -24,6 +24,10 @@ pub const UringBatchResult = struct {
     matched_files: usize = 0,
     matched_lines: usize = 0,
     found: bool = false,
+    /// Per-slot failure (open, read, search), indexed like the `files` of the
+    /// batch. The caller reports them: a file that could not be read is an
+    /// error (exit 2), never a silent "no match".
+    errs: [BATCH_SIZE]?std.os.linux.E = @splat(null),
 };
 
 /// True only on a Linux host that actually exposes io_uring.
