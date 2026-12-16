@@ -1460,8 +1460,9 @@ Cómo lo hace:
   invocarlo. Si lo invocas como `zgrep` (nombre que en Linux usa gzip), elige
   `ziggrep` o `zigrep` si alguno está en el PATH.
 
-`--dry-run` y `--force` siguen significando `--cache` cuando van solos: con
-`--setup` son de `--setup`. `--setup --cache` es error de uso.
+`--dry-run` y `--force` solo modifican `--cache` o `--setup`: con `--setup`
+son de `--setup`, y solos (sin `--cache` ni `--setup`) son error de uso
+(salida 2, no se borra ni se cambia nada). `--setup --cache` es error de uso.
 
 Verificado por `evidence/setup/setup_check.py`, siempre con un HOME falso: el
 plan, la pregunta, la idempotencia, el respaldo, el `--undo` exacto y los
