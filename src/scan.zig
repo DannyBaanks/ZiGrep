@@ -107,6 +107,10 @@ pub const ScanConfig = struct {
     stop_on_nonmatch: bool = false,
     /// `--encoding`: how bytes become the haystack.
     encoding: Encoding = .auto,
+    /// Lines already consumed before `data` (streamed scan of a file too big
+    /// to hold in memory): line numbers continue from here. 0 everywhere
+    /// else.
+    line_base: usize = 0,
 
     /// True when the emission needs the match spans, so the fast
     /// "jump to the next match" path cannot be used.
@@ -608,7 +612,7 @@ fn scanBufferLines(
     var multi_span: ?Match = null;
 
     var line_start: usize = 0;
-    var line_no: usize = 1;
+    var line_no: usize = 1 + config.line_base;
     var last_printed: usize = 0;
     var printed_any = false;
     var after_left: usize = 0;
@@ -1034,7 +1038,7 @@ pub fn scanBuffer(
     }
 
     var line_start: usize = 0;
-    var line_no: usize = 1;
+    var line_no: usize = 1 + config.line_base;
     var pos: usize = 0;
     var heading_out = false;
 
@@ -1307,6 +1311,8 @@ fn scanFileLinux(
 ) FileScan {
     var res: FileScan = .{};
     const prov_start = out.items.len;
+    // Bytes already consumed from a descriptor that cannot seek back.
+    var prefix: []const u8 = &.{};
 
     const rc = linux.openat(linux.AT.FDCWD, path, .{
         .CLOEXEC = true,
@@ -1389,33 +1395,53 @@ fn scanFileLinux(
             if (finishFile(out, gpa, path, show_path, mode, res, config, prov_start, data, if (utf16_bom != null) .file_utf16 else .file, .{ .fd = fd })) |e| res.err = e;
             return res;
         }
-        // File >= sbuf.len: rewind to 0 for the owned-read fallback.
+        // File >= sbuf.len: rewind to 0 for the owned-read fallback. A
+        // descriptor that cannot seek keeps what was already read.
+        if (linux.errno(linux.lseek(fd, 0, linux.SEEK.SET)) != .SUCCESS) prefix = sbuf[0..got];
+    }
+
+    // The size, when the file can say it. Pseudo files cannot: /proc "seq"
+    // files (kallsyms, maps...) reject SEEK_END with EINVAL and most of /proc
+    // and /sys report 0 bytes while holding data. GNU grep reads those to
+    // EOF; zgrep used to answer nothing at all (`-c ' T ' /proc/kallsyms`).
+    var known_size: ?usize = null;
+    var read_why: linux.E = .SUCCESS;
+    if (prefix.len == 0) {
+        const szr = linux.lseek(fd, 0, linux.SEEK.END);
+        if (linux.errno(szr) == .SUCCESS) {
+            const size: usize = @intCast(@as(isize, @bitCast(szr)));
+            if (size > 0) known_size = size;
+        }
         _ = linux.lseek(fd, 0, linux.SEEK.SET);
     }
 
-    const szr = linux.lseek(fd, 0, linux.SEEK.END);
-    const sz_err = linux.errno(szr);
-    if (sz_err != .SUCCESS) {
-        res.err = sz_err;
-        return res;
-    }
-    const size: usize = @intCast(@as(isize, @bitCast(szr)));
-    _ = linux.lseek(fd, 0, linux.SEEK.SET);
-    if (size == 0) {
-        if (finishFile(out, gpa, path, show_path, mode, res, config, prov_start, "", .file, .{ .fd = fd })) |e| res.err = e;
-        return res;
-    }
-
-    // Copy the size snapshot into owned storage before searching it. If a
-    // writer truncates the file, readFully reports the short read as .IO;
-    // once complete, later file changes cannot invalidate this slice.
-    const data = gpa.alloc(u8, size) catch {
-        res.err = .NOMEM;
+    const data: []u8 = if (known_size) |size| blk: {
+        // Copy the size snapshot into owned storage before searching it. If a
+        // writer truncates the file, readFully reports the short read as .IO;
+        // once complete, later file changes cannot invalidate this slice.
+        const d = gpa.alloc(u8, size) catch {
+            // The file does not fit in memory (`ulimit -v`, a 32-bit host):
+            // search it in bounded windows instead of answering a silent
+            // "no match".
+            scanStreamed(gpa, fd, searcher, path, show_path, mode, binary, config, out, &res, stream_window_max, stream_window_min);
+            if (res.err == null) {
+                if (finishFile(out, gpa, path, show_path, mode, res, config, prov_start, "", .file, .{ .fd = fd })) |e| res.err = e;
+            }
+            return res;
+        };
+        if (readFully(fd, d)) |e| {
+            gpa.free(d);
+            res.err = e;
+            return res;
+        }
+        break :blk d;
+    } else readToEnd(gpa, fd, prefix, &read_why) orelse {
+        res.err = read_why;
         return res;
     };
     defer gpa.free(data);
-    if (readFully(fd, data)) |e| {
-        res.err = e;
+    if (data.len == 0) {
+        if (finishFile(out, gpa, path, show_path, mode, res, config, prov_start, "", .file, .{ .fd = fd })) |e| res.err = e;
         return res;
     }
 
@@ -1626,6 +1652,184 @@ pub fn insertGroupSeparator(out: *std.ArrayList(u8), gpa: Allocator, before_len:
 }
 
 /// Reads exactly `buf.len` bytes. Returns null on success or the errno.
+/// Reads `fd` to EOF into an owned buffer that starts with `prefix` (bytes
+/// already consumed). For descriptors whose size is unknown: /proc and /sys
+/// pseudo files, or anything else `lseek(SEEK_END)` cannot measure.
+fn readToEnd(gpa: Allocator, fd: i32, prefix: []const u8, why: *linux.E) ?[]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    var ok = false;
+    defer if (!ok) buf.deinit(gpa);
+    buf.appendSlice(gpa, prefix) catch {
+        why.* = .NOMEM;
+        return null;
+    };
+    while (true) {
+        buf.ensureUnusedCapacity(gpa, @max(64 * 1024, buf.items.len / 2)) catch {
+            why.* = .NOMEM;
+            return null;
+        };
+        const free = buf.unusedCapacitySlice();
+        const rr = linux.read(fd, free.ptr, free.len);
+        const e = linux.errno(rr);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) {
+            why.* = e;
+            return null;
+        }
+        if (rr == 0) break;
+        buf.items.len += rr;
+    }
+    const owned = buf.toOwnedSlice(gpa) catch {
+        why.* = .NOMEM;
+        return null;
+    };
+    ok = true;
+    return owned;
+}
+
+/// Window bounds of `scanStreamed`: it starts at the largest that can be
+/// allocated and halves down to the smallest before giving up.
+const stream_window_max: usize = 64 * 1024 * 1024;
+const stream_window_min: usize = 1024 * 1024;
+
+/// What `scanStreamed` can search window by window with the same result as
+/// one whole-buffer search: every record is decided on its own and only the
+/// line number has to be carried across windows. Context, byte offsets,
+/// `-U`, UTF-16, JSON (absolute offsets, provenance hash of the whole file)
+/// and `--stop-on-nonmatch` look across records or need the whole file.
+fn streamable(config: ScanConfig) bool {
+    return !config.multiline and config.before_context == 0 and config.after_context == 0 and
+        !config.byte_offset and !config.json and !config.provenance and !config.stop_on_nonmatch and
+        !config.heading and config.encoding != .utf16 and forcedBom(config.encoding) == null;
+}
+
+/// Searches `fd` (positioned at 0) in windows of whole records, carrying the
+/// partial last record into the next window. Used when the whole file
+/// cannot be allocated: a 600 MB file under `ulimit -v 300000` used to be a
+/// silent "no match" (rc 1). Applies the binary rule of `searchBytes`: a
+/// signature or a NUL in the first `binary_probe_bytes` makes it binary, a
+/// later NUL ends the text at the start of its line. A configuration it
+/// cannot stream, or a single record bigger than memory, is `.NOMEM` (an
+/// error, exit 2), never a "no match".
+fn scanStreamed(
+    gpa: Allocator,
+    fd: i32,
+    searcher: *const Searcher,
+    path: []const u8,
+    show_path: bool,
+    mode: Mode,
+    allow_binary: bool,
+    config: ScanConfig,
+    out: *std.ArrayList(u8),
+    res: *FileScan,
+    window_max: usize,
+    window_min: usize,
+) void {
+    if (!streamable(config)) {
+        res.err = .NOMEM;
+        return;
+    }
+    var cap = window_max;
+    var buf: []u8 = while (true) {
+        if (gpa.alloc(u8, cap)) |b| break b else |_| {}
+        if (cap / 2 < window_min) {
+            res.err = .NOMEM;
+            return;
+        }
+        cap /= 2;
+    };
+    defer gpa.free(buf);
+
+    const sep = recordSep(config);
+    const nul_is_binary = !allow_binary and !config.null_data;
+    var filled: usize = 0;
+    var eof = false;
+    var first = true;
+    var lines_before: usize = 0;
+    while (true) {
+        while (!eof and filled < buf.len) {
+            const rr = linux.read(fd, buf.ptr + filled, buf.len - filled);
+            const e = linux.errno(rr);
+            if (e == .INTR) continue;
+            if (e != .SUCCESS) {
+                res.err = e;
+                return;
+            }
+            if (rr == 0) {
+                eof = true;
+                break;
+            }
+            filled += rr;
+        }
+        if (filled == 0) return;
+
+        const end = if (eof) filled else if (std.mem.findScalarLast(u8, buf[0..filled], sep)) |i| i + 1 else {
+            // One record longer than the window: grow it or give up.
+            buf = gpa.realloc(buf, buf.len * 2) catch {
+                res.err = .NOMEM;
+                return;
+            };
+            continue;
+        };
+        var window = buf[0..end];
+
+        if (first) {
+            first = false;
+            if (bomFor(window, config) != null) {
+                res.err = .NOMEM; // UTF-16 is decoded whole: not streamable
+                return;
+            }
+            const probe = @min(window.len, binary_probe_bytes);
+            const is_binary = nul_is_binary and (binaryMagicIndex(window) != null or std.mem.findScalar(u8, window[0..probe], 0) != null);
+            if (is_binary) {
+                // `--binary-files=binary` would need every window searched
+                // for the verdict; the other policies never search it.
+                if (config.binary_report == .matches) {
+                    res.err = .NOMEM;
+                    return;
+                }
+                const ts = searchBytes(gpa, window, searcher, path, show_path, mode, allow_binary, config, out) catch {
+                    res.err = .NOMEM;
+                    return;
+                };
+                res.binary = ts.binary;
+                res.bytes = ts.searched;
+                return;
+            }
+        }
+
+        // A late NUL: the text ends at the start of its line.
+        var last = eof;
+        if (nul_is_binary) {
+            if (std.mem.findScalar(u8, window, 0)) |nul| {
+                window = window[0 .. if (std.mem.findScalarLast(u8, window[0..nul], '\n')) |nl| nl + 1 else 0];
+                last = true;
+            }
+        }
+
+        var cfg = config;
+        cfg.line_base = lines_before;
+        if (config.max_count) |mc| cfg.max_count = mc - @min(mc, res.lines);
+        const br = scanBuffer(gpa, window, searcher, path, show_path, mode, cfg, out) catch {
+            res.err = .NOMEM;
+            return;
+        };
+        res.matched = res.matched or br.matched;
+        res.lines += br.lines;
+        res.matches += br.matches;
+        res.bytes += window.len;
+
+        if (last) return;
+        if (br.matched and (mode == .quiet or mode == .files or mode == .files_without_match)) return;
+        if (config.max_count) |mc| if (res.lines >= mc) return;
+        if (config.show_line_no) lines_before += std.mem.countScalar(u8, window, sep);
+
+        const rest = filled - end;
+        std.mem.copyForwards(u8, buf[0..rest], buf[end..filled]);
+        filled = rest;
+    }
+}
+
 fn readFully(fd: i32, buf: []u8) ?linux.E {
     var got: usize = 0;
     while (got < buf.len) {
@@ -2576,5 +2780,105 @@ test "-i regex prefilter keeps lines whose literal holds a 0x80-0x9E byte" {
         const hay = if (std.mem.indexOfScalar(u8, pat, 0x9e) != null) "ab\x9ex\n" else if (pat[0] == '\t') "\ta\x80x\n" else "xa\x80x\n";
         const br = try scanBuffer(a, hay, &s, "f", false, .count, .{}, &out);
         try std.testing.expectEqual(@as(usize, 1), br.lines);
+    }
+}
+
+/// Test helper: `data` searched by `scanStreamed` (tiny windows, so records
+/// straddle windows and one outgrows the window) and by `searchBytes` over
+/// the whole buffer must print and count exactly the same.
+fn expectStreamedMatchesWhole(data: []const u8, needle: []const u8, mode: Mode, config: ScanConfig) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = data });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, ".zig-cache/tmp/{s}/big.txt", .{tmp.sub_path[0..]});
+    const rc = linux.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true }, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: i32 = @intCast(@as(isize, @bitCast(rc)));
+    defer _ = linux.close(fd);
+
+    const searcher = Searcher.init(needle, .auto);
+    var whole: std.ArrayList(u8) = .empty;
+    defer whole.deinit(gpa);
+    const ts = try searchBytes(gpa, data, &searcher, "f", true, mode, false, config, &whole);
+
+    var streamed: std.ArrayList(u8) = .empty;
+    defer streamed.deinit(gpa);
+    var res: FileScan = .{};
+    scanStreamed(gpa, fd, &searcher, "f", true, mode, false, config, &streamed, &res, 64, 16);
+    try std.testing.expect(res.err == null);
+    try std.testing.expectEqualStrings(whole.items, streamed.items);
+    try std.testing.expectEqual(ts.br.matched, res.matched);
+    if (mode != .files and mode != .files_without_match and mode != .quiet) {
+        try std.testing.expectEqual(ts.br.lines, res.lines);
+        try std.testing.expectEqual(ts.br.matches, res.matches);
+    }
+}
+
+test "scanStreamed: windowed search equals the whole-buffer search" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(gpa);
+    var i: usize = 0;
+    while (i < 300) : (i += 1) {
+        var line_buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "row {d} {s}\n", .{ i, if (i % 7 == 0) "hit hit" else "miss" });
+        try data.appendSlice(gpa, line);
+        // One record longer than the 64-byte window, with a match at its end.
+        if (i == 150) {
+            try data.appendNTimes(gpa, 'x', 300);
+            try data.appendSlice(gpa, " hit\n");
+        }
+    }
+    try data.appendSlice(gpa, "last line without newline hit");
+
+    try expectStreamedMatchesWhole(data.items, "hit", .lines, .{});
+    try expectStreamedMatchesWhole(data.items, "hit", .lines, .{ .show_line_no = true });
+    try expectStreamedMatchesWhole(data.items, "hit", .lines, .{ .show_line_no = true, .invert = true });
+    try expectStreamedMatchesWhole(data.items, "hit", .lines, .{ .show_line_no = true, .max_count = 5 });
+    try expectStreamedMatchesWhole(data.items, "hit", .lines, .{ .show_line_no = true, .only_matching = true });
+    try expectStreamedMatchesWhole(data.items, "hit", .count, .{});
+    try expectStreamedMatchesWhole(data.items, "hit", .count, .{ .max_count = 7 });
+    try expectStreamedMatchesWhole(data.items, "hit", .count_matches, .{});
+    try expectStreamedMatchesWhole(data.items, "hit", .files, .{});
+    try expectStreamedMatchesWhole(data.items, "nothing", .files_without_match, .{});
+    try expectStreamedMatchesWhole(data.items, "nothing", .count, .{});
+
+    // A NUL past the probe window ends the text at the start of its line,
+    // exactly as in `searchBytes`.
+    try data.appendNTimes(gpa, 'a', binary_probe_bytes);
+    try data.appendSlice(gpa, "\nbefore hit\nbinary \x00 hit\nafter hit\n");
+    try expectStreamedMatchesWhole(data.items, "hit", .lines, .{ .show_line_no = true });
+    try expectStreamedMatchesWhole(data.items, "hit", .count, .{});
+}
+
+test "scanStreamed: a configuration that needs the whole file is an error, not a no-match" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const searcher = Searcher.init("x", .auto);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var res: FileScan = .{};
+    scanStreamed(gpa, -1, &searcher, "f", false, .lines, false, .{ .after_context = 1 }, &out, &res, 64, 16);
+    try std.testing.expectEqual(@as(?linux.E, .NOMEM), res.err);
+}
+
+test "scanFile: pseudo files of unknown size are read to EOF" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    // /proc/self/maps is a seq file: SEEK_END fails with EINVAL (it used to
+    // be reported as the scan's error). /proc/self/status reports 0 bytes.
+    // No scratch buffer, so the size path is the one exercised.
+    for ([_][:0]const u8{ "/proc/self/maps", "/proc/self/status" }) |p| {
+        const searcher = Searcher.init("-", .auto);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        const res = scanFile(std.testing.io, gpa, &searcher, p, false, .count, false, .{}, &out, null, null);
+        try std.testing.expect(res.err == null);
+        try std.testing.expect(res.matched);
+        try std.testing.expect(res.lines > 0);
     }
 }
