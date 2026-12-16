@@ -1493,10 +1493,13 @@ pub fn parseArgs(allocator: Allocator, args: []const [:0]const u8, opts: *Option
             } else if (std.mem.eql(u8, body, "undo")) {
                 opts.setup_undo = true;
             } else if (std.mem.eql(u8, body, "dry-run")) {
-                opts.cache = true;
+                // A modifier of --cache / --setup, never an action of its own
+                // (checked after the loop).
                 opts.cache_dry_run = true;
             } else if (std.mem.eql(u8, body, "force")) {
-                opts.cache = true;
+                // A modifier of --cache / --setup, never an action of its own:
+                // `zigrep --force -n pat .` used to imply --cache and delete
+                // every Zig cache under $HOME without a prompt.
                 opts.cache_force = true;
             } else if (std.mem.startsWith(u8, body, "cache-root=")) {
                 add_cache_root(opts, body["cache-root=".len..]) catch return error.Usage;
@@ -1928,6 +1931,22 @@ pub fn parseArgs(allocator: Allocator, args: []const [:0]const u8, opts: *Option
     // ripgrep and GNU grep agreed on an empty output and zgrep printed 21
     // count rows).
     if (opts.quiet) opts.mode = .quiet;
+    // `--dry-run` and `--force` only modify `--cache` / `--setup`. On their own
+    // they used to imply `--cache`, so `zigrep --force -n pat .` (a search
+    // with a stray flag) deleted every Zig cache under $HOME without asking.
+    // Refuse before anything runs; --help / --version still answer.
+    if ((opts.cache_dry_run or opts.cache_force) and !opts.cache_explicit and !opts.setup and
+        !opts.print_help and !opts.print_version)
+    {
+        opts.fail = .{
+            .what = if (opts.cache_force)
+                "--force only works with --cache or --setup (nothing was deleted or changed)"
+            else
+                "--dry-run only works with --cache or --setup",
+            .arg = if (opts.cache_force) "--force" else "--dry-run",
+        };
+        return error.Usage;
+    }
     // A matched path is data, never the executable. Reject empty templates and
     // templates that substitute the path into argv[0] before scanning starts.
     if (opts.exec_cmd) |template| {
@@ -1986,8 +2005,8 @@ pub fn parseArgs(allocator: Allocator, args: []const [:0]const u8, opts: *Option
         const ops = positionals.toOwnedSlice(allocator) catch return error.Usage;
         return .{ .pattern = "", .operands = ops };
     }
-    // `--setup` owns --dry-run / --force when present (they imply --cache on
-    // their own, for compatibility); `--undo` only means something with it.
+    // `--setup` owns --dry-run / --force when present (alone they are a usage
+    // error, checked above); `--undo` only means something with it.
     if (opts.setup) {
         if (opts.cache_explicit) {
             opts.fail = .{ .what = "--setup and --cache are separate actions: use one", .arg = "" };
@@ -4152,5 +4171,65 @@ test "parseArgs: -q wins over -c / -l / -L in any order" {
         const args = [_][:0]const u8{ "zgrep", "-c", "pat", "f" };
         _ = try parseArgs(alloc, &args, &opts);
         try std.testing.expectEqual(Mode.count, opts.mode);
+    }
+}
+
+test "parseArgs: --force / --dry-run sin --cache ni --setup son error de uso (no borran nada)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // A search with a stray --force used to imply --cache and delete every
+    // Zig cache under $HOME without a prompt. Now it is refused before
+    // anything runs, in any position and with any other flags.
+    const refused = [_][]const [:0]const u8{
+        &.{ "zgrep", "--force", "-n", "needle", "." },
+        &.{ "zgrep", "-n", "needle", ".", "--force" },
+        &.{ "zgrep", "--dry-run", "needle", "." },
+        &.{ "zgrep", "--force" },
+        &.{ "zgrep", "--dry-run" },
+        &.{ "zgrep", "--force", "-e", "needle", "." },
+        &.{ "zgrep", "--force", "--cache-root", "/tmp/x" },
+        &.{ "zgrep", "--dry-run", "--cache-no-global" },
+        &.{ "zgrep", "--force", "--queries-file", "q.jsonl", "." },
+    };
+    for (refused) |a| {
+        var o: Options = .{};
+        try std.testing.expectError(error.Usage, parseArgs(alloc, a, &o));
+        try std.testing.expect(o.fail != null);
+    }
+
+    // With --cache they are its modifiers.
+    {
+        var o: Options = .{};
+        const a = [_][:0]const u8{ "zgrep", "--cache", "--force", "--cache-root", "/tmp/x" };
+        _ = try parseArgs(alloc, &a, &o);
+        try std.testing.expect(o.cache and o.cache_force and !o.cache_dry_run);
+    }
+    {
+        var o: Options = .{};
+        const a = [_][:0]const u8{ "zgrep", "--dry-run", "--cache" };
+        _ = try parseArgs(alloc, &a, &o);
+        try std.testing.expect(o.cache and o.cache_dry_run);
+    }
+    // With --setup they belong to --setup, and --cache stays off.
+    {
+        var o: Options = .{};
+        const a = [_][:0]const u8{ "zgrep", "--setup", "--force" };
+        _ = try parseArgs(alloc, &a, &o);
+        try std.testing.expect(o.setup and o.cache_force and !o.cache);
+    }
+    {
+        var o: Options = .{};
+        const a = [_][:0]const u8{ "zgrep", "--dry-run", "--setup=claude" };
+        _ = try parseArgs(alloc, &a, &o);
+        try std.testing.expect(o.setup and o.cache_dry_run and !o.cache);
+    }
+    // A plain search never turns into a cache action.
+    {
+        var o: Options = .{};
+        const a = [_][:0]const u8{ "zgrep", "-n", "needle", "." };
+        _ = try parseArgs(alloc, &a, &o);
+        try std.testing.expect(!o.cache and !o.cache_force and !o.cache_dry_run);
     }
 }
