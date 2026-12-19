@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # CLI flag controls: zgrep vs GNU grep 3.11 on a hand-made 3-file tree.
 set -u
-cd "/home/danny/Development/ISyCo Git/ZigGrep"
+cd "/home/danny/Development/ISyCo_Git/ZigGrep"
 Z="$PWD/zig-out/bin/zgrep"
 T=/tmp/opencode/cli_ctrl2
 rm -rf "$T"
