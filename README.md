@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 ZiGrep (`zigrep`, also installed as `zgrep`) is a grep-compatible search tool
-written in Zig 0.16, with no libc dependency. It supports literal and regular
+written in Zig 0.16. The default build has no libc dependency. It supports literal and regular
 expression search, GNU grep and ripgrep option compatibility, and a structured
 JSON output designed for programmatic consumers such as coding agents.
 
@@ -21,7 +21,7 @@ The latest release is `v0.3.3`. The `main` branch is `0.4.0-dev`.
 ```sh
 zigrep "Searcher" src/                  # literal search over a tree
 zigrep 'fn\s+\w+\(' /path/to/project    # regular expression (linear time)
-zigrep -i "ñandú" docs/                 # case-insensitive literal, ASCII + Latin-1
+zigrep -i "ñandú" docs/                 # Unicode simple case folding
 zigrep --sort "pattern" .               # deterministic, GNU grep traversal order
 zigrep --json "pattern" src/            # JSONL events (schema zgrep/1)
 ```
@@ -91,6 +91,25 @@ python3 scripts/diff_fuzz_run.py 20000000   # differential fuzzer, 20 M cases
 `zig build oracle` and a plain `zig build` install a Debug binary into
 `zig-out/`. Rebuild with `-Doptimize=ReleaseFast` before measuring anything.
 
+### Optional PCRE2 support
+
+With the 8-bit PCRE2 headers and library installed (Ubuntu package
+`libpcre2-dev`), build the two CLI binaries and run their tests.
+
+```sh
+zig build cli -Doptimize=ReleaseFast -Dpcre2=true
+zig build test -Dpcre2=true --summary all
+printf 'precio=123 EUR\n' | zig-out/bin/zigrep -Po '(?<=precio=)\d+(?= EUR)'
+printf 'sí sí\nsí no\n' | zig-out/bin/zigrep -Po '(\w+)\s+\1'
+```
+
+The examples print `123` and `sí sí`. Only `-P` (`--pcre2`, `--perl-regexp`)
+selects PCRE2. It uses UTF and Unicode properties, ordered alternatives and
+backtracking. Each `-e` pattern has its own capture numbering. The match,
+depth and heap limits can stop a search with exit status 2. The native
+engine retains its linear-time guarantee. Omit `-P` for that engine.
+Keep `-Dpcre2=true` on rebuilds that install the CLI, including `oracle`.
+
 ## Usage
 
 The installer puts the binary on your `PATH` as `zigrep`, plus the alias
@@ -138,8 +157,8 @@ Four differences from grep are worth knowing before they surprise you:
 2. **Line numbers are off by default**, as in grep. Add `-n`.
 3. **Patterns are extended regex**, as in ripgrep and `grep -E`. Alternation is
    `a|b`; `a\|b` means a literal `|`. Use `-G` for grep's basic syntax.
-   Back-references and lookaround are rejected with an error, never
-   approximated.
+   Use the optional `-P` mode for back-references and lookaround. A build
+   without PCRE2 returns exit status 2 for `-P`.
 4. **Noise is skipped.** Binary files count as "no match" and binary bytes
    are never printed: a binary signature at the start (PDF, ELF, PNG, zip,
    gzip, …) or a NUL in the first 8 KiB makes the file binary; a NUL
@@ -307,11 +326,15 @@ rejected. Measured on a 6-core, 12-thread Ryzen 5:
 - **Regular expressions.** A Thompson NFA is compiled into a lazily built,
   thread-local DFA. Required literals feed the SIMD prefilter. Execution time is
   linear in the input, with no backtracking.
-- **Text handling.** `-i` folds ASCII. For literal patterns it also folds the
-  Latin-1 supplement (á/Á, ñ/Ñ); the regex engine folds ASCII only, so
-  `-i 'ñand.'` does not match `ÑANDÚ` while `-i 'ñandú'` does. Files with a
-  UTF-16 LE/BE byte order mark are decoded, and `--encoding` overrides the
-  detection.
+- **Text handling.** Native `-i` uses Unicode 17 default simple case folding
+  for UTF-8 literals and literal regex atoms. For example, `Σ` matches `ς`
+  and `ß` matches `ẞ`. Folding neither expands `ß` into `ss` nor normalizes
+  accents. `-S` detects Unicode uppercase letters. Original byte offsets are
+  preserved. Native character classes, word boundaries and `.` still operate
+  on bytes. Use `-P` for Unicode classes such as `\p{L}`. The tables in
+  `src/unicode_data.zig` include the Unicode license and can be regenerated
+  with `python3 scripts/gen_casefold.py`. UTF-16 LE/BE files with a byte order
+  mark are decoded, and `--encoding` overrides detection.
 - **I/O.** Workers reuse 256 KB buffers and memory-map only files above 256 KB.
   `--io-engine=auto` makes the first read of a probed file a
   `preadv2(RWF_NOWAIT)` probe and switches to `io_uring` when the tree is not in

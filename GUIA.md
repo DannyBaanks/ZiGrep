@@ -404,8 +404,7 @@ zigrep --sort "const" workspace/assembly
 # expresiones regulares lineales (Thompson NFA + Lazy DFA, sin backtracking catastrófico)
 zigrep 'fn\s+\w+\(' /ruta/al/proyecto
 
-# insensibilidad a mayúsculas; un patrón LITERAL pliega también Latin-1 (á/Á, ñ/Ñ, ü/Ü);
-# una regex (con metacaracteres) solo pliega ASCII: -i 'ñand.' no encuentra ÑANDÚ
+# -i reconoce equivalencias Unicode simples en texto literal y en los literales de una regex
 zigrep -i "ñandú" docs/
 
 # navegación 2D Befunge: techo (solo archivos en raíz a profundidad 0, rebota carpetas)
@@ -508,7 +507,48 @@ enjambre (árbol ≥ 2 MB, varias rutas, `--sort`, `--force-swarm`, …).
 | `1` | no hubo coincidencias |
 | `2` | error: patrón ausente, ruta inexistente, opción desconocida |
 
-`zigrep` soporta tanto búsqueda literal acelerada por SIMD (`-F` o auto) como expresiones regulares lineales (`. [a-z] [^x] \d \w \s * + ? {n,m} | () ^ $`), `-i` (ASCII; Latin-1 solo en patrones literales, la regex pliega ASCII), `-w` (palabra completa) y `-e` (múltiples patrones). Un patrón con salto de línea se rechaza con mensaje y salida 2.
+### Unicode y expresiones avanzadas
+
+```sh
+printf 'ΚΌΣΜΟΣ\nПРИВЕТ\n' | zigrep -i -e κόσμος -e привет
+# ΚΌΣΜΟΣ
+# ПРИВЕТ
+```
+
+Usa el motor nativo para mantener la garantía de tiempo lineal. Con `-i`,
+los literales y las partes literales de una expresión usan las equivalencias
+simples de Unicode 17. `-S` reconoce las mayúsculas Unicode. `ß` coincide con
+`ẞ` y se distingue de `ss`. Los acentos no se normalizan. El punto, las clases
+y las fronteras de palabra del motor nativo siguen trabajando por bytes.
+
+Para usar PCRE2 en Ubuntu necesitas `libpcre2-dev`. Desde la raíz del repo,
+este comando compila solo los dos ejecutables y termina sin imprimir nada
+si todo va bien. Conserva `-Dpcre2=true` al recompilar, incluso con `oracle`.
+Los ejemplos usan el `zigrep` del PATH enlazado a `zig-out/bin/zigrep`.
+
+```sh
+zig build cli -Doptimize=ReleaseFast -Dpcre2=true
+```
+
+Con `-P` puedes exigir texto antes y después del precio sin incluirlo en la
+salida. La referencia `\1` exige que se repita la primera captura.
+
+```sh
+printf 'precio=123 EUR\n' | zigrep -Po '(?<=precio=)\d+(?= EUR)'
+# 123
+printf 'sí sí\nsí no\n' | zigrep -Po '(\w+)\s+\1'
+# sí sí
+printf 'xK\n' | zigrep -ibo k
+# 1:K
+```
+
+`-b` mide bytes del texto original desde cero. `-P` también se escribe
+`--pcre2` o `--perl-regexp`. Activa propiedades Unicode como `\p{L}` y usa
+retroceso. Cada patrón de `-e` numera sus propias capturas. El código 2
+puede indicar que falta PCRE2, que el patrón es inválido o que se alcanzó
+un límite de ejecución. Revisa el mensaje y evita combinar `-P` con `-F` o
+`-G`. Para el modo nativo, `-F` fuerza texto literal y `-w` pide palabra
+completa. Un salto de línea literal en el patrón sigue causando error.
 
 ---
 
@@ -579,8 +619,7 @@ zgrep --text "patron" RUTA           # alias largo de -a
 * `-s` antes se aceptaba y **no suprimía nada**: era un no-op. Ahora suprime
   los mensajes de fichero ilegible.
 
-Lo que **no** está y por qué, en `evidence/feature-corpus/CORPUS.md`
-(PCRE2/-P, multilínea, `-o`, `--color`, `--replace`, `--json`…).
+El inventario histórico de opciones está en `evidence/feature-corpus/CORPUS.md`.
 
 ## 4c. Los spans: -o, --column, --color, --replace, --count-matches
 
@@ -729,7 +768,7 @@ zgrep --heading -e pat a.txt b.txt     # ruta como cabecera
 zgrep --stop-on-nonmatch pat sorted.txt
 ```
 
-**`` era la razón principal de echar de menos PCRE2**, y se resolvió en el
+**`\b` era la razón principal de echar de menos PCRE2**, y se resolvió en el
 motor propio: es una aserción de ancho cero como `^` y `$`, resuelta en el cierre
 del NFA con el contexto del byte anterior y del siguiente. Verificado contra
 `grep -E` en 12 casos (línea y `-o`). Ojo con un detalle que solo se ve midiendo:
@@ -1485,7 +1524,7 @@ errores de uso.
 
 **No lo uses cuando:**
 
-* necesites backreferences o lookaround en regex (no soportados por diseño para garantizar $O(N)$);
+* necesites a la vez la garantía lineal y las referencias hacia atrás de `-P`;
 * el trabajo sea **salida muy voluminosa sobre árboles pequeños** (cientos de
   miles de líneas de salida en < 150 MB): ahí `rg` es 2,2× más rápido y
   `grep` 1,3× más rápido que `zgrep`;
@@ -1549,8 +1588,8 @@ Todo lo crudo queda en `evidence/`; el resumen y la tabla de claims están en
 `zigrep PATTERN` ahora es regex (dialecto tipo `rg`): `. [a-z] [^x] [[:alpha:]] \d \w \s * + ? {n,m} | ( ) ^ $`.
 Un patrón sin metacaracteres usa el kernel literal rápido de siempre. `-F` fuerza literal.
 
-- `-i` ignora mayúsculas (ASCII) · `-w` palabra completa · `-e P` (repetible) varios patrones.
-- No soportado (da error, nunca resultado incorrecto): `\b`, backreferences, lookaround.
+- `-i` ignora mayúsculas en literales Unicode · `-w` palabra completa · `-e P` (repetible) varios patrones.
+- `\b` funciona en el motor nativo. Las referencias hacia atrás y el lookaround requieren `-P`.
 - Motor: NFA -> DFA perezoso por hilo (`src/regex.zig`), lineal, sin backtracking. Si el patrón
   tiene un literal obligatorio (>=3 bytes) se usa como prefiltro y el DFA solo mira esas líneas.
 - Oráculo: `analysis/regex_oracle.py` compara conteos por archivo contra `grep -E` y `rg`.
