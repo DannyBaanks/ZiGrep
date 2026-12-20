@@ -126,13 +126,16 @@ const Parser = struct {
         return self.newNode(.{ .cat = items.items });
     }
 
-    fn parseNumber(self: *Parser) ?u32 {
+    fn parseNumber(self: *Parser) CompileError!?u32 {
         const st = self.i;
         var v: u64 = 0;
         while (self.peek()) |c| {
             if (c < '0' or c > '9') break;
-            v = v * 10 + (c - '0');
-            if (v > 1000) return null;
+            const digit: u64 = c - '0';
+            if (v > (@as(u64, std.math.maxInt(u32)) - digit) / 10) {
+                return fail("repeat count too large");
+            }
+            v = v * 10 + digit;
             self.i += 1;
         }
         if (self.i == st) return null;
@@ -158,7 +161,7 @@ const Parser = struct {
                 '{' => {
                     const save = self.i;
                     self.i += 1;
-                    const a = self.parseNumber();
+                    const a = try self.parseNumber();
                     if (a == null) {
                         self.i = save;
                         break; // literal '{' handled by the next parseAtom
@@ -167,7 +170,7 @@ const Parser = struct {
                     mx = mn;
                     if (self.peek() == ',') {
                         self.i += 1;
-                        mx = self.parseNumber() orelse inf;
+                        mx = (try self.parseNumber()) orelse inf;
                     }
                     if (self.peek() != '}') {
                         self.i = save;
@@ -373,6 +376,10 @@ const Parser = struct {
                 if (e == '<') return self.newNode(.ws);
                 if (e == '>') return self.newNode(.we);
                 if (shorthand(e)) |sh| return self.newNode(.{ .set = sh });
+                // A backslash before a UTF-8 scalar quotes the scalar in GNU
+                // ERE. Route it through literalAtom so -i folds the complete
+                // code point instead of leaving its bytes as separate atoms.
+                if (e >= 0x80) return self.literalAtom(e);
                 const b = try self.escapeByte(e);
                 return self.newNode(.{ .set = self.byteSet(b) });
             },
@@ -1523,6 +1530,20 @@ test "regex: case-insensitive and whole word" {
     try std.testing.expect(!try testMatch("cat", "concatenate", .{ .word = true }));
     try std.testing.expect(try testMatch("cat", "cat", .{ .word = true }));
     try std.testing.expect(try testMatch("cat", "(cat)", .{ .word = true }));
+}
+
+test "regex: escaped UTF-8 literals use Unicode folding under -i" {
+    try std.testing.expect(try testMatch("\\é|z", "É", .{ .icase = true }));
+    try std.testing.expect(try testMatch("\\é|z", "é", .{ .icase = true }));
+    try std.testing.expect(!try testMatch("\\é|z", "e", .{ .icase = true }));
+}
+
+test "regex: counted repeats above 1000 remain quantifiers" {
+    const line = try std.testing.allocator.alloc(u8, 1001);
+    defer std.testing.allocator.free(line);
+    @memset(line, 'a');
+    try std.testing.expect(try testMatch("a{1001}", line, plain));
+    try std.testing.expect(!try testMatch("a{1002}", line, plain));
 }
 
 test "regex: multiline buffer returns the first matching line start" {
