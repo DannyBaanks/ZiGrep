@@ -168,7 +168,10 @@ pub fn isUtf16Bom(bytes: []const u8) ?BomKind {
 pub fn decodeUtf16ToUtf8(gpa: Allocator, raw: []const u8, is_le: bool) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    var i: usize = 2; // skip 2-byte BOM
+    // Auto/forced UTF-16 decoding also accepts input without a BOM. Only
+    // consume the prefix when it is actually present; otherwise the old
+    // unconditional skip silently dropped the first code unit.
+    var i: usize = if (isUtf16Bom(raw) != null) 2 else 0;
     while (i + 1 < raw.len) : (i += 2) {
         const u = if (is_le)
             @as(u16, raw[i]) | (@as(u16, raw[i + 1]) << 8)
@@ -2590,6 +2593,29 @@ test "utf16: BOM detection and LE decoding" {
     const decoded = try decodeUtf16ToUtf8(std.testing.allocator, &utf16_sample, true);
     defer std.testing.allocator.free(decoded);
     try std.testing.expectEqualStrings("Hello\n", decoded);
+}
+
+test "searchBytes: UTF-16 without a BOM keeps the first code unit" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct {
+        raw: []const u8,
+        encoding: Encoding,
+    }{
+        .{ .raw = "H\x00I\x00T\x00\n\x00", .encoding = .utf16 },
+        .{ .raw = "H\x00I\x00T\x00\n\x00", .encoding = .utf16le },
+        .{ .raw = "\x00H\x00I\x00T\x00\n", .encoding = .utf16be },
+        .{ .raw = "\xFF\xFEH\x00I\x00T\x00\n\x00", .encoding = .auto },
+        .{ .raw = "\xFE\xFF\x00H\x00I\x00T\x00\n", .encoding = .auto },
+    };
+    for (cases) |case| {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        const searcher = Searcher.init("HIT", .auto);
+        const ts = try searchBytes(gpa, case.raw, &searcher, "f", false, .lines, false, .{ .encoding = case.encoding }, &out);
+        try std.testing.expect(ts.br.matched);
+        try std.testing.expectEqual(@as(usize, 1), ts.br.lines);
+        try std.testing.expectEqualStrings("HIT\n", out.items);
+    }
 }
 
 // ---------------------------------------------------------------------------

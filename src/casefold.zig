@@ -128,3 +128,107 @@ pub const Literal = struct {
         return std.ascii.isAlphanumeric(b) or b == '_';
     }
 };
+
+fn referenceFind(lit: Literal, hay: []const u8, from: usize, word: bool, stop_nul: bool) ?Literal.Span {
+    var candidate = from;
+    while (candidate < hay.len) : (candidate += 1) {
+        if (stop_nul and hay[candidate] == 0) return .{ .start = candidate, .end = candidate };
+        var pos = candidate;
+        var i: usize = 0;
+        while (i < lit.points.len and pos < hay.len) {
+            if (stop_nul and hay[pos] == 0) break;
+            const cp = fold(read(hay, &pos));
+            if (cp != lit.points[i]) break;
+            i += 1;
+        }
+        if (i != lit.points.len) continue;
+        if (!word or ((candidate == 0 or !Literal.isWord(hay[candidate - 1])) and
+            (pos == hay.len or !Literal.isWord(hay[pos])))) return .{ .start = candidate, .end = pos };
+    }
+    return null;
+}
+
+test "Unicode simple fold table is idempotent and equivalence classes are complete" {
+    for (0..0x110000) |value| {
+        const cp: u21 = @intCast(value);
+        try std.testing.expectEqual(fold(cp), fold(fold(cp)));
+    }
+
+    for (data.fold) |range| {
+        const first, const last, const stride, const delta = range;
+        var cp = first;
+        while (cp <= last) : (cp += stride) {
+            const target: u21 = @intCast(@as(i32, cp) + delta);
+            try std.testing.expectEqual(target, fold(cp));
+            var variants: [4]u21 = undefined;
+            const class = equivalents(target, &variants);
+            var found = false;
+            for (class) |variant| {
+                try std.testing.expectEqual(target, fold(variant));
+                if (variant == cp) found = true;
+            }
+            try std.testing.expect(found);
+        }
+    }
+}
+
+test "Literal.find agrees with a scalar reference across generated UTF-8 and byte starts" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const patterns = [_][]const u8{ "kΣσ", "ſs", "Kk", "ẞςΣ", "a\u{0345}k", "xσx", "k\x00s" };
+    var prng = std.Random.DefaultPrng.init(0x17_0c_a5e);
+    const random = prng.random();
+    var hay: [64]u8 = undefined;
+
+    for (patterns) |pattern| {
+        const literal = (try Literal.init(a, pattern)).?;
+        for (0..1500) |_| {
+            const len = random.uintLessThan(usize, hay.len + 1);
+            for (hay[0..len]) |*b| {
+                b.* = switch (random.uintLessThan(u8, 8)) {
+                    0 => 0,
+                    1 => 0xff,
+                    2 => 0x80,
+                    3 => 0xc0,
+                    4 => 0xe0,
+                    5 => 0xf0,
+                    else => random.uintAtMost(u8, 0x7f),
+                };
+            }
+            // Add valid folded equivalents and multi-byte scalars often enough
+            // to exercise KMP fallback across unequal UTF-8 byte lengths.
+            if (len >= 3 and random.boolean()) {
+                const bytes = [_][]const u8{ "K", "K", "ſ", "S", "Σ", "ς", "σ", "ẞ", "ß" };
+                const token = bytes[random.uintLessThan(usize, bytes.len)];
+                const at = random.uintLessThan(usize, len - 2);
+                @memcpy(hay[at .. at + token.len], token);
+            }
+
+            const subject = hay[0..len];
+            const from = random.uintLessThan(usize, len + 1);
+            for ([_]bool{ false, true }) |word| for ([_]bool{ false, true }) |stop_nul| {
+                const want = referenceFind(literal, subject, from, word, stop_nul);
+                const got = literal.find(subject, from, word, stop_nul);
+                if (!std.meta.eql(want, got)) {
+                    std.debug.print("\nLiteral.find mismatch pat={s} hay={x} from={d} word={} stop_nul={} want={any} got={any}\n", .{ pattern, subject, from, word, stop_nul, want, got });
+                    return error.TestExpectedEqual;
+                }
+            };
+        }
+    }
+}
+
+test "Literal.find preserves overlapping prefixes and byte-based word boundaries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const overlap = (try Literal.init(a, "ſſs")).?;
+    try std.testing.expectEqual(Literal.Span{ .start = 1, .end = 5 }, overlap.find("xſSS", 0, false, false).?);
+    try std.testing.expectEqual(Literal.Span{ .start = 3, .end = 6 }, overlap.find("ssxsss", 0, false, false).?);
+    const equal_bytes = (try Literal.init(a, "k")).?;
+    try std.testing.expectEqual(Literal.Span{ .start = 1, .end = 4 }, equal_bytes.find("!K!", 1, true, false).?);
+    try std.testing.expectEqual(Literal.Span{ .start = 0, .end = 0 }, equal_bytes.find("\x00k", 0, false, true).?);
+    try std.testing.expectEqual(Literal.Span{ .start = 2, .end = 5 }, equal_bytes.find("\xc3\xa9K!", 1, true, false).?);
+}

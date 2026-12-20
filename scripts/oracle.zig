@@ -439,7 +439,15 @@ pub fn main(init: std.process.Init) !void {
     if (builtin.os.tag != .windows) {
         // Each case: the same printf input piped into zigrep and into grep,
         // compared on exit code AND stdout bytes. `printf '\000'` writes a NUL.
-        const StdinCase = struct { name: []const u8, input: []const u8, z_args: []const u8, g_args: []const u8 };
+        // `second_write` inserts a one-second gap so the pipe reader sees a
+        // reproducible record/chunk boundary between the two writes.
+        const StdinCase = struct {
+            name: []const u8,
+            input: []const u8,
+            second_write: ?[]const u8 = null,
+            z_args: []const u8,
+            g_args: []const u8,
+        };
         const stdin_cases = [_]StdinCase{
             .{ .name = "stdin pipeline (pipe -> zigrep)", .input = "alpha\\nbeta\\ngamma\\n", .z_args = "-n 'beta'", .g_args = "-n 'beta'" },
             // M11 R24: binary stdin without the pattern used to print "Binary
@@ -448,11 +456,56 @@ pub fn main(init: std.process.Init) !void {
             // -z on stdin: NUL is the record separator, not a binary marker,
             // and the output records are NUL-terminated (was '\\n').
             .{ .name = "stdin -z: NUL records, NUL output", .input = "abc\\000def\\000", .z_args = "-z 'def'", .g_args = "-z 'def'" },
+            // Split writes pin down stdin's early -q checks. The first case
+            // is a positive control for ^/$ at the end of a record; the
+            // second must not treat a write boundary inside "foobar" as a
+            // new line. The third is a positive control for a real LF.
+            .{
+                .name = "stdin -q anchors: foobar then LF (positive)",
+                .input = "foobar",
+                .second_write = "\\n",
+                .z_args = "-q '^foobar$'",
+                .g_args = "-q '^foobar$'",
+            },
+            .{
+                .name = "stdin -q match cut inside foobar (positive)",
+                .input = "foo",
+                .second_write = "bar\\n",
+                .z_args = "-q 'foobar'",
+                .g_args = "-q 'foobar'",
+            },
+            .{
+                .name = "stdin -q anchor: cut inside match (negative)",
+                .input = "foo",
+                .second_write = "bar\\n",
+                .z_args = "-q '^bar'",
+                .g_args = "-q '^bar'",
+            },
+            .{
+                .name = "stdin -q anchor: LF before cut (positive)",
+                .input = "\\n",
+                .second_write = "bar\\n",
+                .z_args = "-q '^bar'",
+                .g_args = "-q '^bar'",
+            },
+            // stdin's default binary rule skips a stream containing an early
+            // NUL. -q must not report a match found in a later write.
+            .{
+                .name = "stdin -q NUL before match (binary skip)",
+                .input = "\\000",
+                .second_write = "foobar\\n",
+                .z_args = "-q 'foobar'",
+                .g_args = "-q -I 'foobar'",
+            },
         };
         for (stdin_cases) |sc| {
             total_tests += 1;
-            const cmd_z = try std.fmt.allocPrint(arena, "printf '{s}' | {s} {s}", .{ sc.input, exe, sc.z_args });
-            const cmd_g = try std.fmt.allocPrint(arena, "printf '{s}' | grep {s}", .{ sc.input, sc.g_args });
+            const input_cmd = if (sc.second_write) |second|
+                try std.fmt.allocPrint(arena, "{{ printf '{s}'; sleep 1; printf '{s}'; }} 2>/dev/null", .{ sc.input, second })
+            else
+                try std.fmt.allocPrint(arena, "printf '{s}'", .{sc.input});
+            const cmd_z = try std.fmt.allocPrint(arena, "{s} | {s} {s}", .{ input_cmd, exe, sc.z_args });
+            const cmd_g = try std.fmt.allocPrint(arena, "{s} | grep {s}", .{ input_cmd, sc.g_args });
             const z_res = runCmd(arena, init.io, &.{ "sh", "-c", cmd_z }) catch null;
             const g_res = runCmd(arena, init.io, &.{ "sh", "-c", cmd_g }) catch null;
             if (z_res != null and g_res != null and z_res.?.code == g_res.?.code and std.mem.eql(u8, z_res.?.stdout, g_res.?.stdout)) {

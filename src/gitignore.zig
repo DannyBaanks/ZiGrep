@@ -62,8 +62,11 @@ pub fn parse(gpa: Allocator, content: []const u8) Allocator.Error![]Rule {
         var line = raw;
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
         // Trailing spaces are ignored unless escaped ("a\ " keeps one).
-        while (line.len > 0 and (line[line.len - 1] == ' ' or line[line.len - 1] == '\t')) {
-            if (line.len >= 2 and line[line.len - 2] == '\\') break;
+        while (line.len > 0 and line[line.len - 1] == ' ') {
+            var backslashes: usize = 0;
+            var i = line.len - 1;
+            while (i > 0 and line[i - 1] == '\\') : (i -= 1) backslashes += 1;
+            if (backslashes % 2 == 1) break;
             line = line[0 .. line.len - 1];
         }
         if (line.len == 0 or line[0] == '#') continue;
@@ -250,6 +253,32 @@ test "parse: comments, negation, anchoring, dir-only, escapes, trailing spaces" 
     try testing.expectEqualStrings("!bang", rules[6].glob);
     try testing.expect(!rules[6].negate);
     try testing.expectEqualStrings("sp\\ ", rules[7].glob);
+}
+
+test "parse: trailing space escape depends on an odd backslash run" {
+    const content = [_]u8{
+        'e', 'v', 'e', 'n', '\\', '\\', ' ', '\n',
+        'o', 'd', 'd',  '\\', '\\', '\\', ' ', '\n',
+        't', 'a', 'b', '\t', '\n',
+    };
+    const rules = try parse(testing.allocator, &content);
+    defer {
+        for (rules) |r| testing.allocator.free(r.glob);
+        testing.allocator.free(rules);
+    }
+
+    const even_glob = [_]u8{ 'e', 'v', 'e', 'n', '\\', '\\' };
+    const odd_glob = [_]u8{ 'o', 'd', 'd', '\\', '\\', '\\', ' ' };
+    const tab_glob = [_]u8{ 't', 'a', 'b', '\t' };
+    const even_name = [_]u8{ 'e', 'v', 'e', 'n', '\\' };
+    const odd_name = [_]u8{ 'o', 'd', 'd', '\\', ' ' };
+    const tab_name = [_]u8{ 't', 'a', 'b', '\t' };
+    try testing.expectEqualSlices(u8, &even_glob, rules[0].glob);
+    try testing.expectEqualSlices(u8, &odd_glob, rules[1].glob);
+    try testing.expectEqualSlices(u8, &tab_glob, rules[2].glob);
+    try testing.expect(testGlob(&even_name, rules[0].glob));
+    try testing.expect(testGlob(&odd_name, rules[1].glob));
+    try testing.expect(testGlob(&tab_name, rules[2].glob));
 }
 
 test "decide: git semantics over a chain" {

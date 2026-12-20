@@ -434,6 +434,14 @@ pub fn appendJsonString(out: *std.ArrayList(u8), gpa: Allocator, s: []const u8) 
     try out.append(gpa, '"');
 }
 
+fn expectJsonlValid(gpa: Allocator, bytes: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        try std.testing.expect(try std.json.validate(gpa, line));
+    }
+}
+
 test "appendJsonString: escapes los caracteres JSON" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
@@ -730,4 +738,77 @@ test "M9: ventana que llega al final de la línea no lee fuera del slice" {
     try std.testing.expectEqual(@as(usize, 95), w2.start);
     try std.testing.expectEqualStrings("xxxxxHITñ", w2.bytes);
     try std.testing.expect(std.unicode.utf8ValidateSlice(w2.bytes));
+}
+
+test "JSONL: ventanas con UTF-8 y bytes inválidos son válidas en ambos dialectos" {
+    const gpa = std.testing.allocator;
+    const line = "abcde\xff\x80HIT0123456789";
+    const ev: LineEvent = .{
+        .path = "bad\xff.txt",
+        .line_no = 2,
+        .line_start = 41,
+        .line_bytes = line,
+        .span = .{ .start = 7, .end = 10 },
+        .kind = .match,
+        .text = line,
+    };
+    max_columns = 8;
+    defer max_columns = 0;
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try emitLineEvent(&out, gpa, ev);
+    try std.testing.expectEqualStrings(
+        \\{"schema":"zgrep/1","type":"match","path":"bad\u00ff.txt","line":2,"column":8,"byte_start":48,"byte_end":51,"match":"HIT","text":"\u00ff\u0080HIT012","win_start":5,"line_len":20,"inverted":false}
+        \\
+    , out.items);
+    try expectJsonlValid(gpa, out.items);
+
+    out.clearRetainingCapacity();
+    compact = true;
+    defer compact = false;
+    try out.appendSlice(gpa, compact_stream_header);
+    try emitCompactFileHeader(&out, gpa, ev.path, null);
+    try emitLineEvent(&out, gpa, ev);
+    try std.testing.expectEqualStrings(
+        \\{"schema":"zgrep/1c"}
+        \\{"path":"bad\u00ff.txt"}
+        \\["mw",2,8,48,3,"\u00ff\u0080HIT012",5,20]
+        \\
+    , out.items);
+    try expectJsonlValid(gpa, out.items);
+}
+
+test "JSONL: un match vacío al final conserva offsets en ventana normal y compacta" {
+    const gpa = std.testing.allocator;
+    const ev: LineEvent = .{
+        .path = "empty.txt",
+        .line_no = 3,
+        .line_start = 100,
+        .line_bytes = "abcdefghi",
+        .span = .{ .start = 9, .end = 9 },
+        .kind = .match,
+        .text = "abcdefghi",
+    };
+    max_columns = 4;
+    defer max_columns = 0;
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try emitLineEvent(&out, gpa, ev);
+    try std.testing.expectEqualStrings(
+        \\{"schema":"zgrep/1","type":"match","path":"empty.txt","line":3,"column":10,"byte_start":109,"byte_end":109,"match":"","text":"fghi","win_start":5,"line_len":9,"inverted":false}
+        \\
+    , out.items);
+    try expectJsonlValid(gpa, out.items);
+
+    out.clearRetainingCapacity();
+    compact = true;
+    defer compact = false;
+    try emitLineEvent(&out, gpa, ev);
+    try std.testing.expectEqualStrings(
+        \\["mw",3,10,109,0,"fghi",5,9]
+        \\
+    , out.items);
+    try expectJsonlValid(gpa, out.items);
 }

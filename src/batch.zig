@@ -648,3 +648,44 @@ test "parseQueries: ids string y entero, rechaza duplicados y campos desconocido
         \\{"id":"a","pattern":"x","path":["typo"]}
     , &perr));
 }
+
+test "Emitter: --max-results conserva el prefijo y cuenta omitidos UTF-8 por consulta" {
+    const gpa = std.testing.allocator;
+    var e: Emitter = .{ .io = undefined, .gpa = gpa, .max_results = 1 };
+    defer e.deinit();
+    const first = "{\"schema\":\"zgrep/1\",\"type\":\"match\",\"path\":\"café/雪.txt\",\"text\":\"hola 🙂\"}\n";
+    const second = "{\"schema\":\"zgrep/1\",\"type\":\"match\",\"path\":\"café/雪.txt\",\"text\":\"adios ñ\"}\n";
+
+    try e.beginQuery("\"q-ñ\"");
+    try e.feed(first ++ second);
+    try std.testing.expectEqual(@as(usize, 1), e.q_returned);
+    try std.testing.expectEqual(@as(usize, 1), e.q_omitted);
+    try std.testing.expectEqualStrings(
+        "{\"schema\":\"zgrep/1\",\"query_id\":\"q-ñ\",\"type\":\"match\",\"path\":\"café/雪.txt\",\"text\":\"hola 🙂\"}\n",
+        e.staged.items,
+    );
+
+    try e.beginQuery("\"q-雪\"");
+    try e.feed(second);
+    try std.testing.expectEqual(@as(usize, 0), e.q_returned);
+    try std.testing.expectEqual(@as(usize, 1), e.q_omitted);
+    try std.testing.expectEqual(@as(usize, 1), e.returned);
+    try std.testing.expectEqual(@as(usize, 2), e.omitted);
+}
+
+test "Emitter: presupuesto de tokens UTF-8 no parte el evento y cuenta omitted" {
+    const gpa = std.testing.allocator;
+    const raw = "{\"schema\":\"zgrep/1\",\"type\":\"match\",\"path\":\"muestra-雪.txt\",\"text\":\"café 🙂\"}\n";
+    const tagged = "{\"schema\":\"zgrep/1\",\"query_id\":\"q-ñ\",\"type\":\"match\",\"path\":\"muestra-雪.txt\",\"text\":\"café 🙂\"}\n";
+    const budget: usize = @intFromFloat(@ceil(estimateTokens(tagged)));
+    var e: Emitter = .{ .io = undefined, .gpa = gpa, .max_output_tokens = budget };
+    defer e.deinit();
+    try e.beginQuery("\"q-ñ\"");
+    try e.feed(raw ++ raw);
+
+    try std.testing.expectEqualStrings(tagged, e.staged.items);
+    try std.testing.expectEqual(@as(usize, 1), e.returned);
+    try std.testing.expectEqual(@as(usize, 1), e.omitted);
+    try std.testing.expectEqual(Reason.max_output_tokens, e.reason.?);
+    try std.testing.expectEqual(estimateTokens(tagged), e.output_tokens_est);
+}

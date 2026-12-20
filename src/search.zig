@@ -752,7 +752,15 @@ pub const Searcher = struct {
             const ls = if (std.mem.findScalarLast(u8, hay[pos..m], '\n')) |k| pos + k + 1 else pos;
             if (self.multi_exact) return .{ .pos = ls, .nul = false };
             const le = lineEndOrNul(hay, m);
-            if (le < hay.len and hay[le] == 0) return .{ .pos = le, .nul = true };
+            if (le < hay.len and hay[le] == 0) {
+                // A complete regex match before the NUL wins, just as it does
+                // in the DFA-only path. The prefilter only found a required
+                // literal; it cannot decide whether the whole expression
+                // matched before the binary boundary.
+                if (dfa.firstMatchingLine(hay, ls, le, self.crlf) != null)
+                    return .{ .pos = ls, .nul = false };
+                return .{ .pos = le, .nul = true };
+            }
             if (dfa.firstMatchingLine(hay, ls, le, self.crlf) != null) return .{ .pos = ls, .nul = false };
             if (le >= hay.len) return null;
             pos = le + 1;
@@ -1259,6 +1267,15 @@ test "regex span iterator keeps multiline anchors" {
     try std.testing.expectEqual(@as(?Match, null), matches.next());
 }
 
+test "regex span iterator keeps leftmost-longest alternatives" {
+    const s = try build(std.heap.page_allocator, &.{"a|aa"}, .{});
+    var matches = try s.spanIterator(std.testing.allocator, "aaa", 0);
+    defer matches.deinit();
+    try std.testing.expectEqual(Match{ .start = 0, .end = 2 }, matches.next().?);
+    try std.testing.expectEqual(Match{ .start = 2, .end = 3 }, matches.next().?);
+    try std.testing.expectEqual(@as(?Match, null), matches.next());
+}
+
 test "find: differential against naive for random haystacks" {
     var prng = std.Random.DefaultPrng.init(0x5eed_1234_5678_9abc);
     const rnd = prng.random();
@@ -1759,6 +1776,35 @@ test "findOrNul: regex without required literal, against find on NUL-free lines"
     };
 }
 
+test "findOrNul: prefiltered -i -e regexes keep a match before same-line NUL" {
+    const pa = std.heap.page_allocator;
+    const filtered = try build(pa, &.{ "Alpha.*Omega", "Kappa.*Sigma" }, .{ .icase = true });
+    try std.testing.expect(filtered.multi != null);
+    try std.testing.expect(!filtered.multi_exact);
+    try std.testing.expect(filtered.supportsFindOrNul());
+
+    // The candidate and the NUL straddle SIMD edges in both directions.
+    // The equivalent DFA-only search is the reference path.
+    var plain = filtered;
+    plain.multi = null;
+    plain.multi_exact = false;
+    plain.prefilter = null;
+    try std.testing.expect(plain.supportsFindOrNul());
+    const text = "aLpHa-middle-oMeGa";
+    for ([_]usize{ 0, 1, 29, 30, 31, 32, 33, 61, 62, 63, 64, 65, 93, 94, 95, 96, 97, 125, 126, 127, 128 }) |at| {
+        var hay_buf: [192]u8 = undefined;
+        @memset(&hay_buf, 'x');
+        @memcpy(hay_buf[at .. at + text.len], text);
+        const nul_at = at + text.len;
+        hay_buf[nul_at] = 0;
+        const hay = hay_buf[0 .. nul_at + 16];
+        const want = plain.findOrNul(hay, 0);
+        const got = filtered.findOrNul(hay, 0);
+        try std.testing.expectEqual(@as(?Searcher.Hit, .{ .pos = 0, .nul = false }), want);
+        try std.testing.expectEqual(want, got);
+    }
+}
+
 test "build: -z and -U take no line-splitting literal prefilter" {
     const pa = std.heap.page_allocator;
     // Without -z/-U the long literal still gets its prefilter.
@@ -1801,4 +1847,15 @@ test "Unicode simple folding: exact spans, KMP overlap, invalid bytes and smart 
     try std.testing.expect(casefold.hasUpper("яΣ"));
     try std.testing.expect(!casefold.hasUpper("κόσμοςя"));
     try std.testing.expect((try build(a, &.{"ß"}, .{ .icase = true })).find("ss", 0) == null);
+}
+
+test "Unicode spanIterator keeps byte offsets across variable-width case folds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const s = try build(arena.allocator(), &.{"kKk"}, .{ .icase = true, .fixed = true });
+    var matches = try s.spanIterator(std.testing.allocator, "KKk KkK", 0);
+    defer matches.deinit();
+    try std.testing.expectEqual(Match{ .start = 0, .end = 5 }, matches.next().?);
+    try std.testing.expectEqual(Match{ .start = 6, .end = 13 }, matches.next().?);
+    try std.testing.expectEqual(@as(?Match, null), matches.next());
 }

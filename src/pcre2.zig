@@ -16,10 +16,19 @@ pub const Program = struct {
         _ = c.pcre2_set_match_limit_8(limits, 10_000_000);
         _ = c.pcre2_set_depth_limit_8(limits, 1_000);
         _ = c.pcre2_set_heap_limit_8(limits, 20 * 1024); // KiB per match
+        // MATCH_INVALID_UTF is a compile option; invalid subject sequences
+        // become barriers between valid UTF fragments rather than characters.
         var flags: u32 = c.PCRE2_UTF | c.PCRE2_UCP | c.PCRE2_MATCH_INVALID_UTF | c.PCRE2_NEVER_BACKSLASH_C;
         if (o.icase) flags |= c.PCRE2_CASELESS;
         if (o.multiline) flags |= c.PCRE2_MULTILINE else flags |= c.PCRE2_DOLLAR_ENDONLY;
         if (o.dotall or o.null_data) flags |= c.PCRE2_DOTALL;
+        var compile_context: ?*c.pcre2_compile_context_8 = null;
+        defer if (compile_context) |context| c.pcre2_compile_context_free_8(context);
+        if (o.crlf) {
+            compile_context = c.pcre2_compile_context_create_8(null) orelse return error.OutOfMemory;
+            if (c.pcre2_set_newline_8(compile_context, @intCast(c.PCRE2_NEWLINE_CRLF)) != 0)
+                return error.PcreConfigurationFailed;
+        }
         const codes = try arena.alloc(*c.pcre2_code_8, patterns.len);
         var compiled: usize = 0;
         errdefer for (codes[0..compiled]) |code| c.pcre2_code_free_8(code);
@@ -30,7 +39,7 @@ pub const Program = struct {
             if (o.line) source = try std.fmt.allocPrint(arena, "^(?:{s})$", .{source});
             var err: c_int = 0;
             var offset: usize = 0;
-            code.* = c.pcre2_compile_8(source.ptr, source.len, flags, &err, &offset, null) orelse {
+            code.* = c.pcre2_compile_8(source.ptr, source.len, flags, &err, &offset, compile_context) orelse {
                 var msg: [256]u8 = undefined;
                 std.debug.print("zgrep: PCRE2 pattern {d} at byte {d}: {s}\n", .{ compiled + 1, offset, message(err, &msg) });
                 return error.BadRegex;
@@ -94,3 +103,95 @@ pub const Program = struct {
         return best;
     }
 };
+
+test "PCRE2 --crlf anchors use CRLF in multiline subjects" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program = try Program.compile(arena.allocator(), &.{ "foo$", "^bar$" }, .{
+        .multiline = true,
+        .crlf = true,
+    });
+    defer program.deinit();
+    const engine = program.searcher(.{ .multiline = true, .crlf = true });
+    const hay = "foo\r\nbar\r\n";
+    var spans = try engine.spanIterator(arena.allocator(), hay, 0);
+    defer spans.deinit();
+    try std.testing.expectEqualStrings("foo", spans.next().?.slice(hay));
+    try std.testing.expectEqualStrings("bar", spans.next().?.slice(hay));
+    try std.testing.expect(spans.next() == null);
+
+    var lf_program = try Program.compile(arena.allocator(), &.{"foo$"}, .{ .multiline = true });
+    defer lf_program.deinit();
+    try std.testing.expect(lf_program.searcher(.{ .multiline = true }).find(hay, 0) == null);
+}
+
+test "PCRE2 -x and -w wrappers retain line and Unicode word edges" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var exact = try Program.compile(arena.allocator(), &.{"foo"}, .{
+        .line = true,
+        .multiline = true,
+        .crlf = true,
+    });
+    defer exact.deinit();
+    const exact_searcher = exact.searcher(.{ .line = true, .multiline = true, .crlf = true });
+    try std.testing.expectEqual(@as(?usize, 6), exact_searcher.find("xfoo\r\nfoo\r\n", 0));
+    try std.testing.expect(exact_searcher.find("xfoo\r\nbarfoo\r\n", 0) == null);
+
+    var word = try Program.compile(arena.allocator(), &.{"cat"}, .{ .word = true, .multiline = true });
+    defer word.deinit();
+    const word_searcher = word.searcher(.{ .word = true, .multiline = true });
+    const hay = "scat\n猫cat!\n猫 cat!\n";
+    var spans = try word_searcher.spanIterator(arena.allocator(), hay, 0);
+    defer spans.deinit();
+    try std.testing.expectEqualStrings("cat", spans.next().?.slice(hay));
+    try std.testing.expect(spans.next() == null);
+}
+
+test "PCRE2 references stay local to each pattern" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program = try Program.compile(arena.allocator(), &.{ "(a)\\1", "(b)\\1", "(c)(d)\\2\\1" }, .{});
+    defer program.deinit();
+    const hay = "aabbcddc";
+    var spans = try program.searcher(.{}).spanIterator(arena.allocator(), hay, 0);
+    defer spans.deinit();
+    for ([_][]const u8{ "aa", "bb", "cddc" }) |expected|
+        try std.testing.expectEqualStrings(expected, spans.next().?.slice(hay));
+    try std.testing.expect(spans.next() == null);
+}
+
+test "PCRE2 invalid UTF-8 is a barrier and empty matches advance by scalar" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const hay = "\xffa\xc3\xa9";
+
+    var dot = try Program.compile(arena.allocator(), &.{"."}, .{});
+    defer dot.deinit();
+    var spans = try dot.searcher(.{}).spanIterator(arena.allocator(), hay, 0);
+    defer spans.deinit();
+    for ([_][]const u8{ "a", "\xc3\xa9" }) |expected|
+        try std.testing.expectEqualStrings(expected, spans.next().?.slice(hay));
+    try std.testing.expect(spans.next() == null);
+    try std.testing.expectEqual(@as(c_int, 0), dot.failure.load(.acquire));
+
+    var empty = try Program.compile(arena.allocator(), &.{"(?=.)"}, .{});
+    defer empty.deinit();
+    var empty_spans = try empty.searcher(.{}).spanIterator(arena.allocator(), hay, 0);
+    defer empty_spans.deinit();
+    for ([_]usize{ 1, 2 }) |start| {
+        const match = empty_spans.next().?;
+        try std.testing.expectEqual(start, match.start);
+        try std.testing.expectEqual(start, match.end);
+    }
+    try std.testing.expect(empty_spans.next() == null);
+}
+
+test "PCRE2 match-limit errors reach the program failure state" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program = try Program.compile(arena.allocator(), &.{"(*LIMIT_MATCH=1)^(a+)+$"}, .{});
+    defer program.deinit();
+    try std.testing.expect(program.searcher(.{}).find("aaaaaaaaaaaaaaaa!", 0) == null);
+    try std.testing.expect(program.failure.load(.acquire) < 0);
+}
