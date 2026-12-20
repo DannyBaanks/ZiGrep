@@ -44,7 +44,7 @@ pub fn breToEre(arena: std.mem.Allocator, pattern: []const u8) []const u8 {
 
 fn breToEreInto(arena: std.mem.Allocator, pattern: []const u8, out: *std.ArrayList(u8)) !void {
     var in_class = false; // inside [...]
-    var at_branch_start = true; // start of pattern, or after ( | or \(
+    var at_branch_start = true; // start of pattern, or after the BRE operators \( and \|
     var i: usize = 0;
     while (i < pattern.len) : (i += 1) {
         const c = pattern[i];
@@ -115,9 +115,30 @@ fn breToEreInto(arena: std.mem.Allocator, pattern: []const u8, out: *std.ArrayLi
                 try out.appendSlice(arena, "\\]");
                 at_branch_start = false;
             },
+            '^' => {
+                // BRE recognizes ^ only at a pattern or branch start. The
+                // native ERE parser treats it as an anchor in every position.
+                if (at_branch_start) {
+                    try out.append(arena, c);
+                    // Keep branch-start state: `^*` has a literal leading *.
+                } else {
+                    try out.appendSlice(arena, "\\^");
+                    at_branch_start = false;
+                }
+            },
+            '$' => {
+                // BRE recognizes $ only at expression end, before \) or \|.
+                if (isBreEndAnchor(pattern, i)) {
+                    try out.append(arena, c);
+                } else {
+                    try out.appendSlice(arena, "\\$");
+                }
+                at_branch_start = false;
+            },
             '(' => {
                 try out.appendSlice(arena, "\\(");
-                at_branch_start = true;
+                // Unescaped ( is a literal BRE byte, not a group operator.
+                at_branch_start = false;
             },
             ')' => {
                 try out.appendSlice(arena, "\\)");
@@ -133,7 +154,8 @@ fn breToEreInto(arena: std.mem.Allocator, pattern: []const u8, out: *std.ArrayLi
             },
             '|' => {
                 try out.appendSlice(arena, "\\|");
-                at_branch_start = true;
+                // Unescaped | is a literal BRE byte, not an alternation.
+                at_branch_start = false;
             },
             '+' => {
                 try out.appendSlice(arena, "\\+");
@@ -155,14 +177,16 @@ fn breToEreInto(arena: std.mem.Allocator, pattern: []const u8, out: *std.ArrayLi
             },
             else => {
                 try out.append(arena, c);
-                // A leading `^` is the anchor; a `*` right after it is still
-                // "at the start" and literal (POSIX; `grep -G '^*'` matches
-                // lines that begin with a star). It used to repeat the anchor
-                // and select every line.
-                if (!(c == '^' and at_branch_start)) at_branch_start = false;
+                at_branch_start = false;
             },
         }
     }
+}
+
+fn isBreEndAnchor(pattern: []const u8, i: usize) bool {
+    if (i + 1 == pattern.len) return true;
+    return pattern[i + 1] == '\\' and i + 2 < pattern.len and
+        (pattern[i + 2] == ')' or pattern[i + 2] == '|');
 }
 
 test "breToEre: the inverted escapes" {
@@ -210,4 +234,26 @@ test "breToEre: classes are left alone" {
     try std.testing.expectEqualStrings("[[:digit:]]\\+", breToEre(arena.allocator(), "[[:digit:]]+"));
     // A `(` inside a class is a literal in both dialects.
     try std.testing.expectEqualStrings("[(]", breToEre(arena.allocator(), "[(]"));
+}
+
+test "breToEre: anchors are contextual and literal punctuation does not open a branch" {
+    const a = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "a^b", "a\\^b" },
+        .{ "a$b", "a\\$b" },
+        .{ "^a", "^a" },
+        .{ "a$", "a$" },
+        .{ "\\(a\\|^b\\)", "(a|^b)" },
+        .{ "a$\\|b$", "a$|b$" },
+        .{ "\\(a^b$\\)", "(a\\^b$)" },
+        .{ "^*a", "^\\*a" },
+        .{ "(*a", "\\(*a" },
+        .{ "|*a", "\\|*a" },
+        .{ "\\|*a", "|\\*a" },
+    };
+    for (cases) |c| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        try std.testing.expectEqualStrings(c[1], breToEre(arena.allocator(), c[0]));
+    }
 }
