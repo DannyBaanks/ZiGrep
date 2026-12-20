@@ -2617,9 +2617,9 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     // With -f an empty file means "select nothing", which `build` models with
     // the `.never` kind.
     var pattern_list: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer pattern_list.deinit(gpa);
+    defer pattern_list.deinit(arena);
     if (opts.patterns_count > 0 or opts.pattern_files_count > 0) {
-        pattern_list.appendSlice(gpa, opts.patterns[0..opts.patterns_count]) catch return usage_error.Usage;
+        pattern_list.appendSlice(arena, opts.patterns[0..opts.patterns_count]) catch return usage_error.Usage;
         for (opts.pattern_files[0..opts.pattern_files_count]) |pf| {
             readPatternFile(arena, init.io, pf, &pattern_list) catch |err| {
                 if (!opts.no_messages) {
@@ -2629,7 +2629,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             };
         }
     } else {
-        pattern_list.append(gpa, pattern) catch return usage_error.Usage;
+        pattern_list.append(arena, pattern) catch return usage_error.Usage;
     }
     const patterns: []const []const u8 = pattern_list.items;
     for (patterns) |pp| {
