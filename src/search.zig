@@ -1276,6 +1276,37 @@ test "regex span iterator keeps leftmost-longest alternatives" {
     try std.testing.expectEqual(@as(?Match, null), matches.next());
 }
 
+test "alternation prefilter keeps shorter matches when longer branches fail" {
+    const pa = std.heap.page_allocator;
+
+    // The required-literal prefilter sees the longer branch first, but the
+    // DFA must still choose the shorter valid branch at the same or an
+    // overlapping start when that branch fails to match through its end.
+    const same_start = try build(pa, &.{ "abc.*z", "abc" }, .{});
+    try std.testing.expect(same_start.multi != null);
+    try std.testing.expect(!same_start.multi_exact);
+    var same_matches = try same_start.spanIterator(std.testing.allocator, "abc!", 0);
+    defer same_matches.deinit();
+    try std.testing.expectEqual(Match{ .start = 0, .end = 3 }, same_matches.next().?);
+    try std.testing.expectEqual(@as(?Match, null), same_matches.next());
+
+    const overlap = try build(pa, &.{ "abc.*z", "bc" }, .{});
+    try std.testing.expect(overlap.multi != null);
+    var overlap_matches = try overlap.spanIterator(std.testing.allocator, "abc!", 0);
+    defer overlap_matches.deinit();
+    try std.testing.expectEqual(Match{ .start = 1, .end = 3 }, overlap_matches.next().?);
+    try std.testing.expectEqual(@as(?Match, null), overlap_matches.next());
+
+    // With -w, reject the earlier embedded `abc` and keep later valid `b`
+    // branches. `_` remains an ASCII word byte, while punctuation delimits.
+    const words = try build(pa, &.{ "abc", "b" }, .{ .fixed = true, .word = true });
+    var word_matches = try words.spanIterator(std.testing.allocator, "xabc b! _b. (b)", 0);
+    defer word_matches.deinit();
+    try std.testing.expectEqual(Match{ .start = 5, .end = 6 }, word_matches.next().?);
+    try std.testing.expectEqual(Match{ .start = 13, .end = 14 }, word_matches.next().?);
+    try std.testing.expectEqual(@as(?Match, null), word_matches.next());
+}
+
 test "find: differential against naive for random haystacks" {
     var prng = std.Random.DefaultPrng.init(0x5eed_1234_5678_9abc);
     const rnd = prng.random();
