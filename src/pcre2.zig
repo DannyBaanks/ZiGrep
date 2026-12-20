@@ -148,6 +148,34 @@ test "PCRE2 -x and -w wrappers retain line and Unicode word edges" {
     try std.testing.expect(spans.next() == null);
 }
 
+test "PCRE2 -x and -w wrappers enclose alternatives" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var exact = try Program.compile(arena.allocator(), &.{"^foo|bar$"}, .{
+        .line = true,
+        .multiline = true,
+    });
+    defer exact.deinit();
+    const exact_searcher = exact.searcher(.{ .line = true, .multiline = true });
+    const exact_hay = "foo\nbar\nfooX\nXbar\n";
+    var exact_spans = try exact_searcher.spanIterator(arena.allocator(), exact_hay, 0);
+    defer exact_spans.deinit();
+    for ([_][]const u8{"foo", "bar"}) |expected|
+        try std.testing.expectEqualStrings(expected, exact_spans.next().?.slice(exact_hay));
+    try std.testing.expect(exact_spans.next() == null);
+
+    var word = try Program.compile(arena.allocator(), &.{"cat|dog"}, .{ .word = true });
+    defer word.deinit();
+    const word_searcher = word.searcher(.{ .word = true });
+    const word_hay = "cat scatter hotdog dog!";
+    var word_spans = try word_searcher.spanIterator(arena.allocator(), word_hay, 0);
+    defer word_spans.deinit();
+    for ([_][]const u8{"cat", "dog"}) |expected|
+        try std.testing.expectEqualStrings(expected, word_spans.next().?.slice(word_hay));
+    try std.testing.expect(word_spans.next() == null);
+}
+
 test "PCRE2 references stay local to each pattern" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -185,6 +213,31 @@ test "PCRE2 invalid UTF-8 is a barrier and empty matches advance by scalar" {
         try std.testing.expectEqual(start, match.end);
     }
     try std.testing.expect(empty_spans.next() == null);
+}
+
+test "PCRE2 empty alternative retries a non-empty -o match at the same offset" {
+    const scan = @import("scan.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var program = try Program.compile(arena.allocator(), &.{"(?=a)|a"}, .{});
+    defer program.deinit();
+    var engine = program.searcher(.{});
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+
+    _ = try scan.scanBuffer(
+        std.testing.allocator,
+        "a\n",
+        &engine,
+        "stdin",
+        false,
+        .lines,
+        .{ .only_matching = true },
+        &out,
+    );
+    try std.testing.expectEqualStrings("a\n", out.items);
+    try std.testing.expect(!program.failed());
 }
 
 test "PCRE2 match-limit errors reach the program failure state" {
