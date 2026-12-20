@@ -2403,6 +2403,48 @@ fn runBatch(
     return if (any_match) 0 else 1;
 }
 
+/// True when the stdin quiet-mode probe cannot change the search's verdict.
+/// A complete record makes regex anchors stable, but the default binary rule
+/// can still invalidate a match if a NUL occurs in the first probe window.
+fn quietStdinMatchIsSafe(data: []const u8, match_end: usize, opts: Options) bool {
+    const encoding = scan.parseEncoding(opts.encoding) orelse .auto;
+    if (scan.bomFor(data, .{ .encoding = encoding }) != null) return false;
+    if (opts.binary or opts.binary_files == .binary or opts.null_data) return true;
+    if (data.len < scan.binary_probe_bytes) return false;
+    if (scan.binaryMagic(data) != null) return false;
+    if (std.mem.findScalar(u8, data[0..scan.binary_probe_bytes], 0) != null) return false;
+
+    // A NUL after the probe truncates the record containing it. Earlier
+    // complete records remain valid, including while the pipe stays open.
+    if (data.len > scan.binary_probe_bytes) {
+        if (std.mem.findScalarPos(u8, data, scan.binary_probe_bytes, 0)) |nul| {
+            const line_start = if (std.mem.findScalarLast(u8, data[0..nul], '\n')) |nl|
+                nl + 1
+            else
+                0;
+            return match_end <= line_start;
+        }
+    }
+    return true;
+}
+
+/// Search only records whose delimiter has arrived. The caller keeps `checked`
+/// across reads, so a short read never becomes a synthetic start or end anchor.
+fn findCompleteQuietStdinMatch(searcher: *const search.Searcher, data: []const u8, checked: *usize, separator: u8) ?usize {
+    while (std.mem.indexOfScalarPos(u8, data, checked.*, separator)) |at| {
+        const end = at + 1;
+        const record = data[checked.*..end];
+        checked.* = end;
+        if (searcher.find(record, 0) != null) return end;
+    }
+    return null;
+}
+
+fn quietStdinEarlyProbeAllowed(opts: Options) bool {
+    return opts.mode == .quiet and !opts.invert_match and !opts.pcre2 and
+        opts.max_count == null and !opts.multiline and !opts.stop_on_nonmatch;
+}
+
 /// One complete zgrep invocation: parses `args` and runs it, returning the
 /// exit status instead of calling `std.process.exit`, so a batch
 /// (`--queries-file`, M3) can run N searches in one process. Every former
@@ -2688,6 +2730,9 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     if (is_stdin) {
         var stdin_buf: std.ArrayList(u8) = .empty;
         defer stdin_buf.deinit(gpa);
+        var stdin_read_error: ?[]const u8 = null;
+        var quiet_checked: usize = 0;
+        var quiet_match_end: ?usize = null;
         // Pre-reserve capacity if stdin is redirected from a file with known size
         if (std.Io.File.stdin().stat(init.io) catch null) |st| {
             if (st.size > 0) stdin_buf.ensureTotalCapacity(gpa, @intCast(st.size)) catch {};
@@ -2696,15 +2741,25 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
         const stdin_file = std.Io.File.stdin();
         var chunk: [128 * 1024]u8 = undefined;
         while (true) {
-            const rr = stdin_file.readStreaming(init.io, &.{chunk[0..]}) catch break;
+            const rr = stdin_file.readStreaming(init.io, &.{chunk[0..]}) catch |err| {
+                if (err == error.EndOfStream) break;
+                stdin_read_error = @errorName(err);
+                break;
+            };
             if (rr == 0) break;
-            // Zero-latency early abort for quiet mode:
-            if (opts.mode == .quiet and !opts.invert_match and !opts.pcre2) {
-                if (searcher.find(chunk[0..rr], 0) != null) {
-                    return 0;
+            try stdin_buf.appendSlice(gpa, chunk[0..rr]);
+            if (quietStdinEarlyProbeAllowed(opts)) {
+                const separator: u8 = if (opts.null_data) 0 else '\n';
+                if (quiet_match_end == null) {
+                    quiet_match_end = findCompleteQuietStdinMatch(&searcher, stdin_buf.items, &quiet_checked, separator);
+                }
+                if (quiet_match_end) |match_end| {
+                    if (quietStdinMatchIsSafe(stdin_buf.items, match_end, opts)) return 0;
                 }
             }
-            try stdin_buf.appendSlice(gpa, chunk[0..rr]);
+        }
+        if (stdin_read_error) |err| {
+            if (!opts.no_messages) writePathError(gpa, "(standard input)", err, raw_stderr);
         }
 
         const scan_cfg = scan.ScanConfig{
@@ -2772,6 +2827,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
         }
 
         const is_hit = if (opts.mode == .files_without_match) !br.matched else br.matched;
+        if (stdin_read_error != null and !(opts.mode == .quiet and br.matched)) return 2;
         return if (is_hit) 0 else 1;
     }
 
@@ -3298,6 +3354,56 @@ test "parseArgs: -c, -l, -q select modes" {
         _ = try parseArgs(alloc, &a, &o);
         try std.testing.expectEqual(Mode.quiet, o.mode);
     }
+}
+
+test "quiet stdin probes only complete records, not read fragments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+
+    inline for (.{ "foo$", "^bar" }) |pattern| {
+        const searcher = try search.build(gpa, &.{pattern}, .{});
+        var checked: usize = 0;
+        try std.testing.expect(findCompleteQuietStdinMatch(&searcher, "foo", &checked, '\n') == null);
+        try std.testing.expect(findCompleteQuietStdinMatch(&searcher, "foobar\n", &checked, '\n') == null);
+    }
+
+    const end_anchor = try search.build(gpa, &.{"foo$"}, .{});
+    var checked: usize = 0;
+    try std.testing.expectEqual(@as(?usize, 4), findCompleteQuietStdinMatch(&end_anchor, "foo\n", &checked, '\n'));
+
+    const start_anchor = try search.build(gpa, &.{"^bar"}, .{});
+    checked = 0;
+    try std.testing.expectEqual(@as(?usize, 8), findCompleteQuietStdinMatch(&start_anchor, "foo\nbar\n", &checked, '\n'));
+}
+
+test "quiet stdin early success respects binary probe, BOM, -z and -m0" {
+    var opts: Options = .{ .mode = .quiet };
+    try std.testing.expect(!quietStdinMatchIsSafe("foo\n", 4, opts));
+
+    opts.binary = true;
+    try std.testing.expect(quietStdinMatchIsSafe("foo\n", 4, opts));
+    opts.binary = false;
+    opts.null_data = true;
+    try std.testing.expect(quietStdinMatchIsSafe("foo\x00", 4, opts));
+    opts.null_data = false;
+
+    var probe: [scan.binary_probe_bytes + 1]u8 = undefined;
+    @memset(&probe, 'x');
+    @memcpy(probe[0..4], "foo\n");
+    try std.testing.expect(quietStdinMatchIsSafe(&probe, 4, opts));
+    probe[20] = 0;
+    try std.testing.expect(!quietStdinMatchIsSafe(&probe, 4, opts));
+    probe[20] = 'x';
+    probe[scan.binary_probe_bytes] = 0;
+    try std.testing.expect(quietStdinMatchIsSafe(&probe, 4, opts));
+
+    probe[0] = 0xff;
+    probe[1] = 0xfe;
+    try std.testing.expect(!quietStdinMatchIsSafe(&probe, 4, opts));
+
+    opts.max_count = 0;
+    try std.testing.expect(!quietStdinEarlyProbeAllowed(opts));
 }
 
 test "parseArgs: -j takes the rest of the cluster or the next argument" {
