@@ -30,6 +30,8 @@ const setup = @import("setup.zig");
 const batch = @import("batch.zig");
 const out_json = @import("out_json.zig");
 
+const have_pcre2 = @import("build_options").pcre2;
+const PcreProgram = if (have_pcre2) @import("pcre2.zig").Program else void;
 const Algo = search.Algo;
 const Mode = scan.Mode;
 const Allocator = std.mem.Allocator;
@@ -52,6 +54,8 @@ const usage =
     \\options:
     \\  -F                fixed-string pattern(s); without it PATTERN is a regex
     \\  -E                extended regex (the default; kept for grep compat)
+    \\  -P, --pcre2       PCRE2 UTF/UCP, lookaround and back-references
+    \\                    (optional build: zig build -Dpcre2=true)
     \\  -G, --basic-regexp
     \\                    basic regex (grep's default). zgrep speaks ERE, so
     \\                    the pattern is TRANSLATED, not ignored
@@ -239,7 +243,7 @@ const usage =
     \\
     \\regex dialect (same as rg): . [a-z] [^x] [[:alpha:]] \d \w \s * + ? {n,m} | ( ) ^ $
     \\word boundaries \b and \B are supported (zero-width assertions).
-    \\not supported (reported as an error): back-references, lookaround.
+    \\back-references and lookaround require -P (optional PCRE2 backend).
     \\a plain string with no metacharacters takes the fast literal path.
     \\patterns containing a newline are rejected.
     \\when no PATH is given or when PATH is '-', standard input is read.
@@ -363,6 +367,7 @@ pub const Options = struct {
     vimgrep: bool = false,
     /// `-G`: the patterns are BRE, translated to ERE before compiling.
     basic_regexp: bool = false,
+    pcre2: bool = false,
     /// `-S`: insensitive unless the pattern has an uppercase letter (rg).
     smart_case: bool = false,
     /// `-t TYPE` (include) / `--type-not TYPE` (exclude) counts.
@@ -1580,6 +1585,8 @@ pub fn parseArgs(allocator: Allocator, args: []const [:0]const u8, opts: *Option
                 }
                 opts.pattern_files[opts.pattern_files_count] = args[i];
                 opts.pattern_files_count += 1;
+            } else if (std.mem.eql(u8, body, "pcre2") or std.mem.eql(u8, body, "perl-regexp")) {
+                opts.pcre2 = true;
             } else if (std.mem.eql(u8, body, "fixed-strings")) {
                 opts.fixed = true;
             } else if (std.mem.eql(u8, body, "extended-regexp")) {
@@ -1710,6 +1717,7 @@ pub fn parseArgs(allocator: Allocator, args: []const [:0]const u8, opts: *Option
                 // meaning, which is worse than not supporting it.
                 'r', 'I' => {},
                 'E' => {},
+                'P' => opts.pcre2 = true,
                 'G' => opts.basic_regexp = true,
                 'n' => opts.show_line_no = true,
                 's' => opts.no_messages = true,
@@ -1898,6 +1906,11 @@ pub fn parseArgs(allocator: Allocator, args: []const [:0]const u8, opts: *Option
                 },
             }
         }
+    }
+
+    if (opts.pcre2 and (opts.fixed or opts.basic_regexp)) {
+        opts.fail = .{ .what = "-P cannot be combined with -F or -G", .arg = "-P" };
+        return error.Usage;
     }
 
     // rg: `--column` implies `--line-number`; a column alone ("6:beta") is
@@ -2629,7 +2642,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     // `--binary-files=text` is exactly `-a`; `without-match` is the default.
     if (opts.binary_files == .text) opts.binary = true;
 
-    const searcher = search.build(gpa, patterns, .{
+    const build_opts: search.BuildOptions = .{
         .algo = opts.algo,
         .fixed = opts.fixed,
         .icase = opts.ignore_case,
@@ -2640,7 +2653,22 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
         .multiline = opts.multiline,
         .dotall = opts.multiline_dotall,
         .null_data = opts.null_data,
-    }) catch |e| switch (e) {
+    };
+    var perl: ?PcreProgram = null;
+    defer if (have_pcre2) {
+        if (perl) |*program| program.deinit();
+    };
+    const searcher = if (opts.pcre2) blk: {
+        if (!have_pcre2) {
+            std.debug.print("zgrep: -P requires PCRE2 support (rebuild with zig build -Dpcre2=true)\n", .{});
+            return 2;
+        }
+        perl = PcreProgram.compile(arena, patterns, build_opts) catch |err| {
+            if (err == error.OutOfMemory) std.debug.print("zgrep: out of memory\n", .{});
+            return 2;
+        };
+        break :blk perl.?.searcher(build_opts);
+    } else search.build(gpa, patterns, build_opts) catch |e| switch (e) {
         error.BadRegex => {
             std.debug.print("zgrep: invalid regex: {s}\n", .{@import("regex.zig").last_error});
             return 2;
@@ -2671,7 +2699,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             const rr = stdin_file.readStreaming(init.io, &.{chunk[0..]}) catch break;
             if (rr == 0) break;
             // Zero-latency early abort for quiet mode:
-            if (opts.mode == .quiet and !opts.invert_match) {
+            if (opts.mode == .quiet and !opts.invert_match and !opts.pcre2) {
                 if (searcher.find(chunk[0..rr], 0) != null) {
                     return 0;
                 }
@@ -2722,6 +2750,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
         const ts = scan.searchBytes(gpa, data, &searcher, path_label, show_p, opts.mode, opts.binary, scan_cfg, &out) catch {
             return 2;
         };
+        if (have_pcre2 and perl != null and perl.?.failed()) return 2;
         const br = ts.br;
 
         // stdin uses the same once-per-file emitter as files: the hand-written
@@ -2909,6 +2938,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
         // POSIX/GNU grep (and rg): with -q a match wins over an error, so
         // `zgrep -q pat present missing` is 0, not 2. --exec also runs in
         // quiet mode but keeps "any error is 2".
+        if (have_pcre2 and perl != null and perl.?.failed()) return 2;
         if (matched and opts.mode == .quiet and opts.exec_cmd == null) return 0;
         // A file or directory the swarm could not read, or a failed write to
         // stdout, is exit 2 like GNU grep (it used to be a silent 0/1).
@@ -3096,6 +3126,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             var k: usize = 0;
             while (k < probe and !ctx.found.load(.acquire)) : (k += 1) scanOne(&ctx, k, main_scratch);
             ctx.next.store(k, .release);
+            if (have_pcre2 and perl != null and perl.?.failed()) return 2;
             if (ctx.found.load(.acquire)) return 0;
         }
         var threads: std.ArrayList(std.Thread) = .empty;
@@ -3185,6 +3216,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
         s.buf = .empty;
     }
 
+    if (have_pcre2 and perl != null and perl.?.failed()) return 2;
     // `--exec`: run the command on every file that matched. A non-zero child
     // exit is an error (grep's exit 2 slot), never a "no match".
     var exec_failed = false;
@@ -4429,4 +4461,37 @@ test "batchQueryProblem: --setup global no corre por consulta" {
     const b = [_][:0]const u8{ "zgrep", "--json", "--sort", "-i", "-e", "x", "--", "f" };
     _ = try parseArgs(arena.allocator(), &b, &ok);
     try std.testing.expect(batchQueryProblem(&ok, &g) == null);
+}
+
+test "PCRE2 CLI aliases, clustered flags and conflicting dialects" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][:0]const u8{ "-Poi", "--pcre2", "--perl-regexp" }) |flag| {
+        var o: Options = .{};
+        _ = try parseArgs(arena.allocator(), &.{ "zigrep", flag, "(a)\\1" }, &o);
+        try std.testing.expect(o.pcre2);
+    }
+    for ([_][:0]const u8{ "-PF", "-GP" }) |flag| {
+        var o: Options = .{};
+        try std.testing.expectError(error.Usage, parseArgs(arena.allocator(), &.{ "zigrep", flag, "a" }, &o));
+    }
+}
+
+test "PCRE2 lookaround, independent references, Unicode and empty alternatives" {
+    if (!have_pcre2) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var program = try PcreProgram.compile(a, &.{ "(?<=:)(\\w+) \\1(?=!)", "(ab)\\1", "(?=é)|é" }, .{ .icase = true });
+    defer program.deinit();
+    const engine = program.searcher(.{});
+    const hay = ":Σ ς! abab é";
+    var it = try engine.spanIterator(a, hay, 0);
+    defer it.deinit();
+    for ([_][]const u8{ "Σ ς", "abab", "", "é" }) |expected| {
+        try std.testing.expectEqualStrings(expected, it.next().?.slice(hay));
+    }
+    try std.testing.expect(it.next() == null);
+    try std.testing.expect(engine.find("a:Σ ς?\n:Σ\nς!\n", 0) == null);
+    try std.testing.expect(!program.failed());
 }

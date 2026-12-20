@@ -12,14 +12,16 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    b.installArtifact(exe);
+    const cli = b.step("cli", "Install zigrep and zgrep only");
+    cli.dependOn(&b.addInstallArtifact(exe, .{}).step);
+    b.getInstallStep().dependOn(cli);
 
     // Also install under the official name "zigrep"
     const zigrep_exe = b.addExecutable(.{
         .name = "zigrep",
         .root_module = exe.root_module,
     });
-    b.installArtifact(zigrep_exe);
+    cli.dependOn(&b.addInstallArtifact(zigrep_exe, .{}).step);
 
     // The matcher sweep imports src/search.zig directly (as an anonymous
     // import), so it can never drift from the matchers the binary ships.
@@ -59,6 +61,24 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    // Only the CLI and its tests can opt into the system PCRE2 library.
+    const pcre2 = b.option(bool, "pcre2", "Enable -P via system libpcre2-8") orelse false;
+    const options = b.addOptions();
+    options.addOption(bool, "pcre2", pcre2);
+    const modules = [_]*std.Build.Module{ exe.root_module, unit_tests.root_module };
+    for (modules) |mod| mod.addOptions("build_options", options);
+    if (pcre2) {
+        const header = b.addTranslateC(.{
+            .root_source_file = b.path("src/pcre2_8.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+        const api = header.createModule();
+        for (modules) |mod| {
+            mod.addImport("pcre2_api", api);
+            mod.linkSystemLibrary("pcre2-8", .{});
+        }
+    }
     const run_unit_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run zgrep unit tests");
     test_step.dependOn(&run_unit_tests.step);
@@ -72,7 +92,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_oracle = b.addRunArtifact(oracle_exe);
-    run_oracle.step.dependOn(b.getInstallStep());
+    run_oracle.step.dependOn(cli);
     const oracle_step = b.step("oracle", "Run differential oracle tests against GNU grep and ripgrep");
     oracle_step.dependOn(&run_oracle.step);
 

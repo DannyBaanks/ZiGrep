@@ -226,7 +226,7 @@ const Parser = struct {
             'r' => '\r',
             '0' => 0,
             else => if (std.ascii.isAlphanumeric(c))
-                fail("unsupported escape (back-references and lookaround are not supported; \\b and \\B ARE)")
+                fail("unsupported escape (use -P for back-references and lookaround; \\b and \\B ARE)")
             else
                 c,
         };
@@ -345,7 +345,7 @@ const Parser = struct {
                 if (self.i + 1 < self.src.len and self.src[self.i] == '?' and self.src[self.i + 1] == ':') {
                     self.i += 2;
                 } else if (self.peek() == '?') {
-                    return fail("unsupported group syntax (?...): only (?:...) is allowed");
+                    return fail("unsupported group syntax (?...): use -P for lookaround");
                 }
                 const inner = try self.parseAlt();
                 if (self.peek() != ')') return fail("unclosed group (");

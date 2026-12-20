@@ -119,7 +119,14 @@ pub fn foldNeedle(text: []u8) void {
     }
 }
 
-pub const Kind = enum { literal, regex, never };
+pub const Kind = enum { literal, regex, external, never };
+
+/// Record-oriented backends receive the complete subject for lookbehind
+/// and anchors, even when iterating after a previous match.
+const RecordMatcher = struct {
+    context: *anyopaque,
+    match: *const fn (*anyopaque, []const u8, usize, bool) ?Match,
+};
 
 /// A match location inside a line: `hay[start..end)`.
 pub const Match = struct {
@@ -141,6 +148,7 @@ pub const SpanIterator = struct {
     gpa: Allocator,
     regex_ends: ?[]usize = null,
     done: bool = false,
+    retry_empty: bool = false,
 
     pub fn deinit(self: *SpanIterator) void {
         if (self.regex_ends) |ends| self.gpa.free(ends);
@@ -150,6 +158,29 @@ pub const SpanIterator = struct {
 
     pub fn next(self: *SpanIterator) ?Match {
         if (self.done) return null;
+        if (self.searcher.external) |engine| {
+            // After an empty match, try a non-empty alternative at that
+            // offset before advancing by one complete UTF-8 scalar.
+            if (self.retry_empty) {
+                self.retry_empty = false;
+                if (engine.match(engine.context, self.hay, self.next_from, true)) |m| {
+                    self.advance(m.start, m.end);
+                    return m;
+                }
+                if (self.next_from >= self.hay.len) {
+                    self.done = true;
+                    return null;
+                }
+                _ = casefold.read(self.hay, &self.next_from);
+            }
+            const m = engine.match(engine.context, self.hay, self.next_from, false) orelse {
+                self.done = true;
+                return null;
+            };
+            self.next_from = m.end;
+            self.retry_empty = m.start == m.end;
+            return m;
+        }
         if (self.regex_ends) |ends| {
             var p = self.next_from;
             while (p < ends.len) : (p += 1) {
@@ -198,6 +229,7 @@ pub const Searcher = struct {
     algo: Algo,
     /// `.literal` (default, the original fast path) or `.regex` (lazy DFA).
     kind: Kind = .literal,
+    external: ?RecordMatcher = null,
     wide: ?casefold.Literal = null,
     /// Literal kinds only: `needle` is stored lower-cased and matched ASCII
     /// case-insensitively.
@@ -376,6 +408,18 @@ pub const Searcher = struct {
     /// An empty needle matches at `start` (grep semantics: matches every line).
     pub fn find(self: *const Searcher, hay: []const u8, start: usize) ?usize {
         if (self.kind == .never) return null;
+        if (self.external) |engine| {
+            if (self.multiline or self.null_data or hay.len == 0)
+                return (engine.match(engine.context, hay, start, false) orelse return null).start;
+            var pos = start;
+            while (pos < hay.len) {
+                const end = std.mem.findScalarPos(u8, hay, pos, '\n') orelse hay.len;
+                const visible = end - @as(usize, @intFromBool(self.crlf and end > pos and hay[end - 1] == '\r'));
+                if (engine.match(engine.context, hay[pos..visible], 0, false) != null) return pos;
+                pos = end + 1;
+            }
+            return null;
+        }
         if (self.kind == .regex) return self.findRegex(hay, start);
         if (self.wide) |wide| return (wide.find(hay, start, self.word, false) orelse return null).start;
         if (self.word) return self.findWord(hay, start);
@@ -399,6 +443,7 @@ pub const Searcher = struct {
     pub fn canMatchNewline(self: *const Searcher) bool {
         return switch (self.kind) {
             .never => false,
+            .external => true,
             .literal => std.mem.findScalar(u8, self.needle, '\n') != null,
             .regex => for (self.prog.?.sets) |set| {
                 if (set['\n']) break true;
