@@ -198,7 +198,7 @@ const Parser = struct {
         var s: Set = @splat(false);
         for (0..256) |ci| {
             const c: u8 = @intCast(ci);
-            const ok = if (std.mem.eql(u8, name, "alpha")) std.ascii.isAlphabetic(c) else if (std.mem.eql(u8, name, "digit")) std.ascii.isDigit(c) else if (std.mem.eql(u8, name, "alnum")) std.ascii.isAlphanumeric(c) else if (std.mem.eql(u8, name, "upper")) std.ascii.isUpper(c) else if (std.mem.eql(u8, name, "lower")) std.ascii.isLower(c) else if (std.mem.eql(u8, name, "space")) (std.ascii.isWhitespace(c)) else if (std.mem.eql(u8, name, "punct")) (std.ascii.isPrint(c) and !std.ascii.isAlphanumeric(c) and c != ' ') else if (std.mem.eql(u8, name, "xdigit")) std.ascii.isHex(c) else if (std.mem.eql(u8, name, "word")) (std.ascii.isAlphanumeric(c) or c == '_') else if (std.mem.eql(u8, name, "blank")) (c == ' ' or c == '\t') else return null;
+            const ok = if (std.mem.eql(u8, name, "alpha")) std.ascii.isAlphabetic(c) else if (std.mem.eql(u8, name, "digit")) std.ascii.isDigit(c) else if (std.mem.eql(u8, name, "alnum")) std.ascii.isAlphanumeric(c) else if (std.mem.eql(u8, name, "upper")) std.ascii.isUpper(c) else if (std.mem.eql(u8, name, "lower")) std.ascii.isLower(c) else if (std.mem.eql(u8, name, "space")) (std.ascii.isWhitespace(c)) else if (std.mem.eql(u8, name, "punct")) (std.ascii.isPrint(c) and !std.ascii.isAlphanumeric(c) and c != ' ') else if (std.mem.eql(u8, name, "xdigit")) std.ascii.isHex(c) else if (std.mem.eql(u8, name, "word")) (std.ascii.isAlphanumeric(c) or c == '_') else if (std.mem.eql(u8, name, "blank")) (c == ' ' or c == '\t') else if (std.mem.eql(u8, name, "cntrl")) (c < 0x20 or c == 0x7f) else if (std.mem.eql(u8, name, "graph")) (c >= 0x21 and c <= 0x7e) else if (std.mem.eql(u8, name, "print")) (c >= 0x20 and c <= 0x7e) else return null;
             if (ok) {
                 s[c] = true;
             }
@@ -1496,6 +1496,53 @@ test "regex: literals, dot, classes" {
     try std.testing.expect(!try testMatch("[[:digit:]]{3}", "ab12c3", plain));
     try std.testing.expect(try testMatch("\\d+\\.\\d+", "v 3.14", plain));
     try std.testing.expect(!try testMatch("\\d+\\.\\d+", "v 314", plain));
+}
+
+test "regex: POSIX byte classes have the C-locale ASCII membership" {
+    for (0..256) |ci| {
+        const c: u8 = @intCast(ci);
+        const upper = c >= 'A' and c <= 'Z';
+        const lower = c >= 'a' and c <= 'z';
+        const digit = c >= '0' and c <= '9';
+        const alpha = upper or lower;
+        const space = c == ' ' or (c >= '\t' and c <= '\r');
+        const punct = c >= '!' and c <= '~' and !alpha and !digit;
+        const xdigit = digit or (c >= 'A' and c <= 'F') or (c >= 'a' and c <= 'f');
+        const cntrl = c < 0x20 or c == 0x7f;
+        const classes = [_]struct { name: []const u8, member: bool }{
+            .{ .name = "alpha", .member = alpha },
+            .{ .name = "digit", .member = digit },
+            .{ .name = "alnum", .member = alpha or digit },
+            .{ .name = "upper", .member = upper },
+            .{ .name = "lower", .member = lower },
+            .{ .name = "space", .member = space },
+            .{ .name = "punct", .member = punct },
+            .{ .name = "xdigit", .member = xdigit },
+            .{ .name = "blank", .member = c == ' ' or c == '\t' },
+            .{ .name = "cntrl", .member = cntrl },
+            .{ .name = "graph", .member = c >= 0x21 and c <= 0x7e },
+            .{ .name = "print", .member = c >= 0x20 and c <= 0x7e },
+        };
+        for (classes) |class| {
+            const set = Parser.classSet(class.name).?;
+            try std.testing.expectEqual(class.member, set[ci]);
+        }
+    }
+}
+
+test "regex: bracket class edge bytes and escapes" {
+    try std.testing.expect(try testMatch("[]a]", "]", plain));
+    try std.testing.expect(!try testMatch("[]a]", "b", plain));
+    try std.testing.expect(try testMatch("[-a]", "-", plain));
+    try std.testing.expect(try testMatch("[a-]", "-", plain));
+    try std.testing.expect(try testMatch("[a-c]", "c", plain));
+    try std.testing.expect(!try testMatch("[a-c]", "d", plain));
+    try std.testing.expect(try testMatch("[^a-c]", "d", plain));
+    try std.testing.expect(!try testMatch("[^a-c]", "b", plain));
+    // In the rg dialect, the backslash quotes these bytes inside a class.
+    try std.testing.expect(try testMatch("[\\]]", "]", plain));
+    try std.testing.expect(try testMatch("[a\\-c]", "-", plain));
+    try std.testing.expect(!try testMatch("[a\\-c]", "b", plain));
 }
 
 test "regex: repeats and alternation" {
