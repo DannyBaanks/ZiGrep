@@ -19,7 +19,8 @@
 //!   word boundaries  \b  \B   (zero-width, resolved in the NFA closure)
 //! Not supported (reported as errors, never silently mis-matched):
 //! back-references, lookaround. `.` and classes work on bytes, so a multi-byte
-//! UTF-8 character is several bytes; -i folds ASCII only.
+//! UTF-8 character is several bytes. Literal atoms support Unicode simple folding.
+const casefold = @import("casefold.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
@@ -314,6 +315,28 @@ const Parser = struct {
         return self.newNode(.{ .set = set });
     }
 
+    // Compile a scalar's equivalents as complete UTF-8 alternatives.
+    // Byte classes must never mix prefixes and suffixes from different scalars.
+    fn literalAtom(self: *Parser, b: u8) CompileError!*Node {
+        if (self.icase and casefold.needsWide(b)) {
+            var end = self.i - 1;
+            const cp = casefold.read(self.src, &end);
+            if (cp <= 0x10ffff) {
+                self.i = end;
+                var buf: [4]u21 = undefined;
+                const variants = casefold.equivalents(cp, &buf);
+                const nodes = try self.a.alloc(*Node, variants.len);
+                for (variants, nodes) |variant, *node| {
+                    var bytes: [4]u8 = undefined;
+                    const len = std.unicode.utf8Encode(variant, &bytes) catch unreachable;
+                    node.* = try literalNode(self.a, bytes[0..len], false);
+                }
+                return altOf(self.a, nodes);
+            }
+        }
+        return self.newNode(.{ .set = self.byteSet(b) });
+    }
+
     fn parseAtom(self: *Parser) CompileError!*Node {
         const c = self.peek().?;
         self.i += 1;
@@ -353,7 +376,7 @@ const Parser = struct {
                 const b = try self.escapeByte(e);
                 return self.newNode(.{ .set = self.byteSet(b) });
             },
-            else => return self.newNode(.{ .set = self.byteSet(c) }),
+            else => return self.literalAtom(c),
         }
     }
 };
@@ -381,7 +404,10 @@ pub fn parse(arena: Allocator, pattern: []const u8, o: ParseOptions) CompileErro
 pub fn literalNode(arena: Allocator, text: []const u8, icase: bool) CompileError!*Node {
     var p: Parser = .{ .a = arena, .src = text, .icase = icase };
     var items: std.ArrayList(*Node) = .empty;
-    for (text) |c| try items.append(arena, try p.newNode(.{ .set = p.byteSet(c) }));
+    while (p.peek()) |c| {
+        p.i += 1;
+        try items.append(arena, try p.literalAtom(c));
+    }
     if (items.items.len == 0) return p.newNode(.empty);
     if (items.items.len == 1) return items.items[0];
     return p.newNode(.{ .cat = items.items });

@@ -1327,7 +1327,18 @@ pub fn scanBuffer(
     // A regex gets the same through its literal prefilter.
     var pf_tuned: Searcher = undefined;
     const tuned: ?Searcher = base_searcher.retunedFor(data) orelse base_searcher.retunedRegex(data, &pf_tuned);
-    const searcher: *const Searcher = if (tuned) |*t| t else base_searcher;
+    var selected: Searcher = undefined;
+    var searcher: *const Searcher = if (tuned) |*t| t else base_searcher;
+
+    // ASCII literals retain their SIMD kernel unless a non-ASCII equivalent
+    // could occur. Decide once per buffer, never once per occurrence.
+    if (searcher.wide) |wide| {
+        if (wide.ascii and std.mem.find(u8, data, "ſ") == null and std.mem.find(u8, data, "K") == null) {
+            selected = searcher.*;
+            selected.wide = null;
+            searcher = &selected;
+        }
+    }
 
     if (data.len == 0) {
         return res;

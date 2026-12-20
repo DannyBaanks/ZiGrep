@@ -15,6 +15,7 @@
 //! passed by pointer into the hot loop.
 const std = @import("std");
 const regex = @import("regex.zig");
+const casefold = @import("casefold.zig");
 const bre = @import("bre.zig");
 const Allocator = std.mem.Allocator;
 
@@ -164,6 +165,14 @@ pub const SpanIterator = struct {
             self.done = true;
             return null;
         }
+        if (self.searcher.wide) |wide| {
+            const m = wide.find(self.hay, self.next_from, self.searcher.word, false) orelse {
+                self.done = true;
+                return null;
+            };
+            self.advance(m.start, m.end);
+            return .{ .start = m.start, .end = m.end };
+        }
         const start = self.searcher.find(self.hay, self.next_from) orelse {
             self.done = true;
             return null;
@@ -189,6 +198,7 @@ pub const Searcher = struct {
     algo: Algo,
     /// `.literal` (default, the original fast path) or `.regex` (lazy DFA).
     kind: Kind = .literal,
+    wide: ?casefold.Literal = null,
     /// Literal kinds only: `needle` is stored lower-cased and matched ASCII
     /// case-insensitively.
     icase: bool = false,
@@ -367,6 +377,7 @@ pub const Searcher = struct {
     pub fn find(self: *const Searcher, hay: []const u8, start: usize) ?usize {
         if (self.kind == .never) return null;
         if (self.kind == .regex) return self.findRegex(hay, start);
+        if (self.wide) |wide| return (wide.find(hay, start, self.word, false) orelse return null).start;
         if (self.word) return self.findWord(hay, start);
         return self.findRaw(hay, start);
     }
@@ -654,6 +665,10 @@ pub const Searcher = struct {
     pub fn findOrNul(self: *const Searcher, hay: []const u8, start: usize) ?Hit {
         std.debug.assert(self.supportsFindOrNul());
         if (self.kind == .regex) return self.regexOrNul(hay, start);
+        if (self.wide) |wide| {
+            const m = wide.find(hay, start, self.word, true) orelse return null;
+            return .{ .pos = m.start, .nul = m.start == m.end };
+        }
         if (!self.word) return self.rawOrNul(hay, start);
         // -w: the next raw hit, until one is delimited by non-word bytes.
         var pos = start;
@@ -1023,6 +1038,7 @@ pub fn build(gpa: Allocator, patterns: []const []const u8, o: BuildOptions) Buil
             if (!o.icase and !o.word) return Searcher.init(if (o.fixed) patterns[0] else text, o.algo);
             if (o.icase) foldNeedle(text);
             var s = Searcher.init(text, o.algo);
+            if (o.icase) s.wide = try casefold.Literal.init(gpa, lit);
             s.icase = o.icase;
             s.word = o.word;
             return s;
@@ -1718,4 +1734,26 @@ test "canMatchNewline: what makes -U search the whole buffer as one record" {
     try std.testing.expect(!(try build(pa, &.{"a[^x]b"}, .{})).canMatchNewline());
     try std.testing.expect((try build(pa, &.{"foo\\nbar"}, .{ .multiline = true })).canMatchNewline());
     try std.testing.expect(!(try build(pa, &.{"foo"}, .{ .multiline = true })).canMatchNewline());
+}
+
+test "Unicode simple folding: exact spans, KMP overlap, invalid bytes and smart case" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pats = [_][]const u8{ "κόσμος", "Привет", "𐐀", "ß", "ſ", "k", "K", "σΣς" };
+    const texts = [_][]const u8{ "ΚΌΣΜΟΣ", "ПРИВЕТ", "𐐨", "ẞ", "S", "K", "K", "Σςσ" };
+    for (pats, texts) |pat, hay| {
+        const lit = try build(a, &.{pat}, .{ .icase = true });
+        const full = try build(a, &.{pat}, .{ .icase = true, .line = true, .fixed = true });
+        try std.testing.expectEqual(Match{ .start = 0, .end = hay.len }, lit.matchSpan(hay, 0).?);
+        try std.testing.expectEqual(Match{ .start = 0, .end = hay.len }, full.matchSpan(hay, 0).?);
+    }
+    const s = try build(a, &.{"kkσ"}, .{ .icase = true, .fixed = true });
+    try std.testing.expectEqual(Match{ .start = 4, .end = 10 }, s.matchSpan("\xffKkKς", 0).?);
+    const re = try build(a, &.{ "^κόσμοσ+$", "^привет$" }, .{ .icase = true });
+    try std.testing.expect(re.find("ΚΌΣΜΟΣΣ", 0) != null);
+    try std.testing.expect(re.find("ПРИВЕТ", 0) != null);
+    try std.testing.expect(casefold.hasUpper("яΣ"));
+    try std.testing.expect(!casefold.hasUpper("κόσμοςя"));
+    try std.testing.expect((try build(a, &.{"ß"}, .{ .icase = true })).find("ss", 0) == null);
 }

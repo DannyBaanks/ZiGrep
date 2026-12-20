@@ -58,7 +58,7 @@ const usage =
     \\  -e PATTERN        search for PATTERN; repeat for several (any may match)
     \\  -f, --file=FILE   read patterns from FILE (one per line, repeatable)
     \\  -x, --line-regexp match whole lines only
-    \\  -i, --ignore-case ignore case (ASCII; Latin-1 too for literal patterns)
+    \\  -i, --ignore-case ignore case (Unicode simple folding for literals)
     \\  -v, --invert-match
     \\                    select non-matching lines
     \\  -w, --word-regexp match whole words only
@@ -954,25 +954,7 @@ fn add_cache_root(opts: *Options, path: []const u8) usage_error!void {
     opts.cache_roots_count += 1;
 }
 
-/// `-S`: does the pattern contain an uppercase letter? Patterns are UTF-8,
-/// so Latin-1 uppercase is the two-byte sequence C3 80..C3 9E (À..Þ), minus
-/// C3 97 (×), the same range the -i folding handles (search.zig). The old
-/// check read raw bytes 0xC0..0xDE as Latin-1, so the UTF-8 lead byte 0xC3 of
-/// any accented LOWERCASE letter (ñ, á, ü...) counted as uppercase and
-/// `-S ñandú` stayed case-sensitive (M11 round 2, R20).
-fn patternHasUpper(pat: []const u8) bool {
-    var i: usize = 0;
-    while (i < pat.len) : (i += 1) {
-        const c = pat[i];
-        if (c >= 'A' and c <= 'Z') return true;
-        if (c == 0xC3 and i + 1 < pat.len) {
-            const d = pat[i + 1];
-            if (d >= 0x80 and d <= 0x9E and d != 0x97) return true;
-            i += 1;
-        }
-    }
-    return false;
-}
+const patternHasUpper = @import("casefold.zig").hasUpper;
 
 /// `--nav SPEC`: parse errors become usage errors with a specific message.
 fn parseNav(opts: *Options, spec: []const u8, invalid_what: []const u8) usage_error!nav.NavPlan {
