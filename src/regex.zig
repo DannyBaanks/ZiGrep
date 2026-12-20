@@ -132,7 +132,9 @@ const Parser = struct {
         while (self.peek()) |c| {
             if (c < '0' or c > '9') break;
             const digit: u64 = c - '0';
-            if (v > (@as(u64, std.math.maxInt(u32)) - digit) / 10) {
+            // Bound explicit counts by the compiler's node budget. The
+            // reserved infinity marker must only come from an open range.
+            if (v > (max_nfa_nodes - digit) / 10) {
                 return fail("repeat count too large");
             }
             v = v * 10 + digit;
@@ -668,7 +670,13 @@ const Builder = struct {
                     }
                 }
                 var m: u32 = 0;
-                while (m < r.min) : (m += 1) cur = try self.emit(r.child, cur);
+                while (m < r.min) : (m += 1) {
+                    const entry = try self.emit(r.child, cur);
+                    // Empty subexpressions emit no nodes. Repeating one,
+                    // even inside another counted group, cannot change cur.
+                    if (entry == cur) break;
+                    cur = entry;
+                }
                 return cur;
             },
         }
@@ -1536,6 +1544,15 @@ test "regex: escaped UTF-8 literals use Unicode folding under -i" {
     try std.testing.expect(try testMatch("\\é|z", "É", .{ .icase = true }));
     try std.testing.expect(try testMatch("\\é|z", "é", .{ .icase = true }));
     try std.testing.expect(!try testMatch("\\é|z", "e", .{ .icase = true }));
+}
+
+test "regex: explicit counts are bounded even for empty subexpressions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "(){4294967295}", "a{0,4294967295}", "a{60001}" }) |pattern| {
+        try std.testing.expectError(error.BadRegex, parse(arena.allocator(), pattern, plain));
+    }
+    try std.testing.expect(try testMatch("((){60000}){60000}a", "a", plain));
 }
 
 test "regex: counted repeats above 1000 remain quantifiers" {

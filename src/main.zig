@@ -2433,7 +2433,10 @@ fn quietStdinMatchIsSafe(data: []const u8, match_end: usize, opts: Options) bool
 fn findCompleteQuietStdinMatch(searcher: *const search.Searcher, data: []const u8, checked: *usize, separator: u8) ?usize {
     while (std.mem.indexOfScalarPos(u8, data, checked.*, separator)) |at| {
         const end = at + 1;
-        const record = data[checked.*..end];
+        // The line DFA understands LF, but -z matches a single subject
+        // and its NUL terminator is never part of that subject.
+        const limit = if (separator == 0) at else end;
+        const record = data[checked.*..limit];
         checked.* = end;
         if (searcher.find(record, 0) != null) return end;
     }
@@ -2750,7 +2753,9 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             try stdin_buf.appendSlice(gpa, chunk[0..rr]);
             if (quietStdinEarlyProbeAllowed(opts)) {
                 const separator: u8 = if (opts.null_data) 0 else '\n';
-                if (quiet_match_end == null) {
+                // An incomplete record may span many reads. Only revisit
+                // its prefix once a delimiter actually arrives.
+                if (quiet_match_end == null and std.mem.indexOfScalar(u8, chunk[0..rr], separator) != null) {
                     quiet_match_end = findCompleteQuietStdinMatch(&searcher, stdin_buf.items, &quiet_checked, separator);
                 }
                 if (quiet_match_end) |match_end| {
@@ -3375,6 +3380,17 @@ test "quiet stdin probes only complete records, not read fragments" {
     const start_anchor = try search.build(gpa, &.{"^bar"}, .{});
     checked = 0;
     try std.testing.expectEqual(@as(?usize, 8), findCompleteQuietStdinMatch(&start_anchor, "foo\nbar\n", &checked, '\n'));
+}
+
+test "quiet stdin excludes the NUL separator from -z matches" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const extra = try search.build(arena.allocator(), &.{"^foo.$"}, .{ .null_data = true });
+    const exact = try search.build(arena.allocator(), &.{"^foo$"}, .{ .null_data = true });
+    var checked: usize = 0;
+    try std.testing.expect(findCompleteQuietStdinMatch(&extra, "foo\x00", &checked, 0) == null);
+    checked = 0;
+    try std.testing.expectEqual(@as(?usize, 4), findCompleteQuietStdinMatch(&exact, "foo\x00", &checked, 0));
 }
 
 test "quiet stdin early success respects binary probe, BOM, -z and -m0" {
