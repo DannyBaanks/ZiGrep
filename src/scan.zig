@@ -2740,6 +2740,42 @@ test "scanBuffer: max-count stops matching but still drains after-context" {
     , got);
 }
 
+test "scanBuffer: -C1 merges nearby groups and preserves an unterminated EOF line" {
+    const data = "pre0\nHIT a\nmid2\nHIT b\nHIT c\nmid5\nskip6\nskip7\nHIT d\nskip9\nskip10\nskip11\nHIT eof";
+    const got = try runWithConfig(data, "HIT", .lines, .{ .show_line_no = true, .before_context = 1, .after_context = 1 }, "f", false);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings(
+        \\1-pre0
+        \\2:HIT a
+        \\3-mid2
+        \\4:HIT b
+        \\5:HIT c
+        \\6-mid5
+        \\--
+        \\8-skip7
+        \\9:HIT d
+        \\10-skip9
+        \\--
+        \\12-skip11
+        \\13:HIT eof
+        \\
+    , got);
+}
+
+test "scanBuffer: -v -m2 -C1 merges context and drains through EOF" {
+    const data = "HIT0\none\nHIT2\ntwo\nthree\nHIT5\nfour";
+    const got = try runWithConfig(data, "HIT", .lines, .{ .invert = true, .max_count = 2, .show_line_no = true, .before_context = 1, .after_context = 1 }, "f", false);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings(
+        \\1-HIT0
+        \\2:one
+        \\3-HIT2
+        \\4:two
+        \\5-three
+        \\
+    , got);
+}
+
 test "scanBuffer: --no-line-number keeps the context separator" {
     const got = try runWithConfig(ctx_data, "HIT", .lines, .{ .before_context = 1, .after_context = 1, .show_line_no = false }, "a.txt", false);
     defer std.testing.allocator.free(got);
