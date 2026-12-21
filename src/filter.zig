@@ -880,6 +880,10 @@ pub const FilterEngine = struct {
 
     /// `isDirExcluded` plus the ignore rules of `node` for `dir/dir_name`.
     pub fn isDirExcludedAt(self: *const FilterEngine, node: ?*const IgnoreNode, dir: []const u8, dir_name: []const u8) bool {
+        return self.isDirExcludedFrom(node, dir, dir_name, self.roots);
+    }
+
+    pub fn isDirExcludedFrom(self: *const FilterEngine, node: ?*const IgnoreNode, dir: []const u8, dir_name: []const u8, roots: []const []const u8) bool {
         if (self.skip_hidden and dir_name.len > 0 and dir_name[0] == '.') {
             return true;
         }
@@ -896,7 +900,7 @@ pub const FilterEngine = struct {
 
         if (self.has_dir_globs) {
             var buf: [4096]u8 = undefined;
-            const rel = if (self.has_path_patterns) self.relPath(&buf, dir, dir_name) else null;
+            const rel = if (self.has_path_patterns) relPathFor(roots, &buf, dir, dir_name) else null;
             if (self.excludedByGlob(dir_name, rel, true)) return true;
         }
         return ignoredByRules(node, dir, dir_name, true);
@@ -916,18 +920,28 @@ pub const FilterEngine = struct {
 
     /// `isFileExcludedIn` plus the ignore rules of `node`.
     pub fn isFileExcludedAt(self: *const FilterEngine, node: ?*const IgnoreNode, dir: []const u8, file_name: []const u8) bool {
+        return self.isFileExcludedFrom(node, dir, file_name, self.roots);
+    }
+
+    pub fn isFileExcludedFrom(self: *const FilterEngine, node: ?*const IgnoreNode, dir: []const u8, file_name: []const u8, roots: []const []const u8) bool {
         if (!self.has_path_patterns) return self.fileExcluded(node, dir, file_name, null);
         var buf: [4096]u8 = undefined;
-        return self.fileExcluded(node, dir, file_name, self.relPath(&buf, dir, file_name));
+        return self.fileExcluded(node, dir, file_name, relPathFor(roots, &buf, dir, file_name));
     }
 
     /// `dir/name` relative to the longest root that prefixes `dir`, with '/'
     /// separators. null if it does not fit the buffer.
     pub fn relPath(self: *const FilterEngine, buf: []u8, dir: []const u8, name: []const u8) ?[]const u8 {
+        return relPathFor(self.roots, buf, dir, name);
+    }
+
+    // Walkers pass only their own operand. The other operands may be
+    // nested inside it and must not change the meaning of a path glob.
+    fn relPathFor(roots: []const []const u8, buf: []u8, dir: []const u8, name: []const u8) ?[]const u8 {
         var sub: []const u8 = dir;
         var best: usize = 0;
         var found = false;
-        for (self.roots) |root0| {
+        for (roots) |root0| {
             var root = root0;
             while (root.len > 1 and (root[root.len - 1] == '/' or root[root.len - 1] == '\\')) root = root[0 .. root.len - 1];
             if (std.mem.eql(u8, dir, root)) {

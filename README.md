@@ -16,7 +16,7 @@ JSON output designed for programmatic consumers such as coding agents.
   Correctness is checked in CI against GNU grep and ripgrep. The benchmarks below
   are Linux-only and make no claim about Windows performance.
 
-The latest release is `v0.3.3`. The `main` branch is `0.5.0-dev`.
+The latest release is `v0.3.3`. The `main` branch is `0.6.0-dev`.
 
 ```sh
 zigrep "Searcher" src/                  # literal search over a tree

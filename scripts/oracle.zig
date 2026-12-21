@@ -284,6 +284,19 @@ const cases = [_]TestCase{
         .rg_args = &.{ "-n", "-F", "--ignore-file=scripts/fixtures/exclude.txt", "Searcher", "src" },
         .expected_exit = 0,
     },
+    // ZiGrep evaluates globs per operand. Only the outer operand can
+    // select the known fixture. Use its contents as the reference once,
+    // independent of ripgrep's choice of base for multiple operands.
+    .{
+        .name = "nested roots keep the outer glob base",
+        .zigrep_args = &.{ "-hF", "-g", "fixtures/*.txt", "search.zig", "scripts", "scripts/fixtures" },
+        .rg_args = &.{ "--no-filename", "-F", "search.zig", "scripts/fixtures/exclude.txt" },
+    },
+    .{
+        .name = "sorted nested roots keep the outer glob base",
+        .zigrep_args = &.{ "--sort", "-hF", "-g", "fixtures/*.txt", "search.zig", "scripts/fixtures", "scripts" },
+        .rg_args = &.{ "--no-filename", "-F", "search.zig", "scripts/fixtures/exclude.txt" },
+    },
     .{
         .name = "short -g name glob '*.zig'",
         .zigrep_args = &.{ "-l", "-g", "*.zig", "-F", "pub const FilterEngine = struct", "src" },

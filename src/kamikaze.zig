@@ -211,6 +211,9 @@ pub const SpinLock = struct {
 
 /// A directory scheduled for exploration by a Scout worker.
 pub const DirTask = struct {
+    /// Byte length of the original operand in path. A "." root disappears
+    /// when joining a child, so zero denotes a path already relative to it.
+    root_len: usize = 0,
     path: [:0]const u8,
     policy: vfs.OpenPolicy = .{},
     depth: usize = 0,
@@ -254,7 +257,12 @@ pub const WorkPool = struct {
         self.lock.lock();
         defer self.lock.unlock();
         const copy = try self.gpa.dupeZ(u8, root);
-        try self.dir_queue.append(self.gpa, .{ .path = copy, .policy = policy, .depth = 0, .ign = ign });
+        try self.dir_queue.append(self.gpa, .{
+            .path = copy,
+            .root_len = if (std.mem.eql(u8, root, ".")) 0 else root.len,
+            .policy = policy,
+            .ign = ign,
+        });
         self.dirs_in_flight += 1;
     }
 
@@ -430,6 +438,7 @@ fn reportBatchFileError(ctx: *KamikazeContext, dir_path: []const u8, name: []con
 
 fn scoutDirConcurrent(
     ctx: *KamikazeContext,
+    root_len: usize,
     dir: [:0]const u8,
     open_policy: vfs.OpenPolicy,
     depth: usize,
@@ -450,6 +459,10 @@ fn scoutDirConcurrent(
         return;
     };
     defer stream.close();
+
+    // Each job owns its path. Keep the glob base even if a parent job
+    // finishes on another thread, without retaining a pointer to that job.
+    const root = if (root_len == 0) "." else dir[0..root_len];
 
     // Pass 1 applies every filter except the ignore files and notes which
     // ignore files the directory holds; pass 2 (below) applies the rules,
@@ -493,7 +506,7 @@ fn scoutDirConcurrent(
 
         if (kind == .directory) {
             if (!recurse_subdirs) continue;
-            if (ctx.filter.isDirExcludedAt(null, dir, entry.name)) continue;
+            if (ctx.filter.isDirExcludedFrom(null, dir, entry.name, &.{root})) continue;
             // rg's --max-depth counts from the root, so depth 0 IS the root:
             // `--max-depth 1` never descends.
             if (ctx.max_depth != 0 and depth + 1 >= ctx.max_depth) continue;
@@ -504,7 +517,7 @@ fn scoutDirConcurrent(
         } else if (kind == .file) {
             present.note(entry.name);
             if (!scan_files) continue;
-            if (ctx.filter.isFileExcludedAt(null, dir, entry.name)) continue;
+            if (ctx.filter.isFileExcludedFrom(null, dir, entry.name, &.{root})) continue;
             try files.append(ctx.gpa, .{
                 .name = try ctx.gpa.dupeZ(u8, entry.name),
                 .policy = policy,
@@ -526,6 +539,7 @@ fn scoutDirConcurrent(
         if (FilterEngine.ignoredByRules(ign, dir, candidate.name, true)) continue;
         try subdirs.append(ctx.gpa, .{
             .path = try joinPathSentinel(ctx.gpa, dir, candidate.name),
+            .root_len = root_len,
             .policy = candidate.policy,
             .depth = depth + 1,
             .ign = ign,
@@ -752,7 +766,7 @@ pub fn kamikazeWorker(ctx: *KamikazeContext) void {
         // 2. Try to pop a directory (Scout next directory)
         if (ctx.pool.popDir()) |task| {
             idle_count = 0;
-            scoutDirConcurrent(ctx, task.path, task.policy, task.depth, task.ign) catch {};
+            scoutDirConcurrent(ctx, task.root_len, task.path, task.policy, task.depth, task.ign) catch {};
             ctx.pool.finishDir();
             ctx.gpa.free(task.path);
             continue;
