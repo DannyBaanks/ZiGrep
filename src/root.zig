@@ -23,6 +23,7 @@ pub const uring = @import("uring.zig");
 
 test {
     _ = main_mod;
+    _ = @import("casefold.zig");
     _ = search;
     _ = regex;
     _ = walk;
