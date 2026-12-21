@@ -3154,6 +3154,100 @@ fn runBytes(data: []const u8, needle: []const u8, mode: Mode, allow_binary: bool
     return searchBytes(std.testing.allocator, data, &searcher, "f", false, mode, allow_binary, config, out);
 }
 
+fn referenceCountByRecord(data: []const u8, searcher: *const Searcher, config: ScanConfig) usize {
+    const sep = recordSep(config);
+    var count: usize = 0;
+    var start: usize = 0;
+    while (start < data.len) {
+        const end = std.mem.findScalarPos(u8, data, start, sep) orelse data.len;
+        var selected = searcher.find(data[start..end], 0) != null;
+        if (config.invert) selected = !selected;
+        if (selected) {
+            count += 1;
+            if (config.max_count) |mc| if (count >= mc) break;
+        }
+        if (end == data.len) break;
+        start = end + 1;
+    }
+    return count;
+}
+
+fn expectCountMatchesRecordReference(data: []const u8, searcher: *const Searcher, config: ScanConfig) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    const result = try scanBuffer(std.testing.allocator, data, searcher, "f", false, .count, config, &out);
+    const expected = referenceCountByRecord(data, searcher, config);
+    try std.testing.expectEqual(expected, result.lines);
+    try std.testing.expectEqual(expected != 0, result.matched);
+}
+
+test "scanBufferCount agrees with a per-record reference at prefix and mode boundaries" {
+    const literal = Searcher.init("needle", .auto);
+
+    // The reusable prefix includes every byte through the first literal hit.
+    // Exercise the 31/32 byte limit and the first byte beyond it, while
+    // changing headers both before and after matching records.
+    inline for (.{ 31, 32, 33 }) |prefix_len| {
+        var data: std.ArrayList(u8) = .empty;
+        defer data.deinit(std.testing.allocator);
+        const header_len = prefix_len - "needle".len;
+        for (0..header_len) |_| try data.append(std.testing.allocator, 'H');
+        try data.appendSlice(std.testing.allocator, "needle first\n");
+        for (0..header_len) |_| try data.append(std.testing.allocator, 'H');
+        try data.appendSlice(std.testing.allocator, "needle tail needle\n");
+        try data.append(std.testing.allocator, 'J');
+        for (1..header_len) |_| try data.append(std.testing.allocator, 'H');
+        try data.appendSlice(std.testing.allocator, "needle changed header\n");
+        try data.append(std.testing.allocator, 'J');
+        for (1..header_len) |_| try data.append(std.testing.allocator, 'H');
+        try data.appendSlice(std.testing.allocator, "needle final");
+        try std.testing.expectEqual(@as(usize, 4), referenceCountByRecord(data.items, &literal, .{}));
+        try expectCountMatchesRecordReference(data.items, &literal, .{});
+    }
+
+    // -m caps matching records; -w and -x use their own match semantics.
+    try expectCountMatchesRecordReference("miss\nneedle one\nneedle two\nneedle three", &literal, .{ .max_count = 2 });
+    try expectCountMatchesRecordReference("needle\r\nmiss\r\nneedle", &literal, .{ .crlf = true });
+    var word = literal;
+    word.word = true;
+    try expectCountMatchesRecordReference("needle\nxneedle\nneedle_x\n!needle!\n", &word, .{});
+
+    const whole_line = try search.build(std.heap.page_allocator, &.{"needle"}, .{ .fixed = true, .line = true });
+    try expectCountMatchesRecordReference("needle\nxneedle\nneedle \nneedle", &whole_line, .{});
+
+    // -a treats NUL as ordinary data, -z makes it the record separator, and
+    // inversion selects the records that do not contain the literal.
+    {
+        const data = "before\x00needle\nneedle\n";
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(std.testing.allocator);
+        const text = try runBytes(data, "needle", .count, true, .{}, &out);
+        try std.testing.expect(!text.binary);
+        try std.testing.expectEqual(referenceCountByRecord(data, &literal, .{}), text.br.lines);
+    }
+    const null_data = try search.build(std.heap.page_allocator, &.{"needle"}, .{ .fixed = true, .null_data = true });
+    try expectCountMatchesRecordReference("needle\ninside\x00other needle\x00none", &null_data, .{ .null_data = true });
+    try expectCountMatchesRecordReference("needle\nnone\nneedle too\nother", &literal, .{ .invert = true });
+}
+
+test "scanBufferCount checks late NUL after reusing a repeated prefix" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const data = ("x" ** binary_probe_bytes) ++ "\nneedle seed\nhdr=needle first\nhdr=needle\x00hidden\nhdr=needle after";
+    const result = try runBytes(data, "needle", .count, false, .{}, &out);
+    const nul = std.mem.findScalar(u8, data, 0).?;
+    const cut = (std.mem.findScalarLast(u8, data[0..nul], '\n') orelse unreachable) + 1;
+    try std.testing.expectEqual(@as(usize, 2), result.br.lines);
+    try std.testing.expectEqual(@as(?usize, cut), result.br.nul_cut);
+    try std.testing.expectEqual(cut, result.searched);
+
+    // -a keeps both the matching record containing NUL and later records.
+    const allowed = try runBytes(data, "needle", .count, true, .{}, &out);
+    try std.testing.expectEqual(@as(usize, 4), allowed.br.lines);
+    try std.testing.expectEqual(data.len, allowed.searched);
+}
+
 test "searchBytes: repeated prefixes still respect record limits, word boundaries and late NULs" {
     const gpa = std.testing.allocator;
     var out: std.ArrayList(u8) = .empty;
