@@ -209,14 +209,14 @@ test "walk: sorting is lexical and max depth stops at the requested directory" {
 
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try std.fmt.bufPrintZ(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
-    try expectWalkSuffixes(gpa, root, 1, &.{"/root.txt"});
-    try expectWalkSuffixes(gpa, root, 2, &.{ "/a/child.txt", "/root.txt", "/z/child.txt" });
-    try expectWalkSuffixes(gpa, root, 0, &.{
-        "/a/child.txt",
-        "/a/deep/grandchild.txt",
-        "/root.txt",
-        "/z/child.txt",
-    });
+    const sep = std.fs.path.sep_str;
+    const root_file = sep ++ "root.txt";
+    const first = sep ++ "a" ++ sep ++ "child.txt";
+    const nested = sep ++ "a" ++ sep ++ "deep" ++ sep ++ "grandchild.txt";
+    const last = sep ++ "z" ++ sep ++ "child.txt";
+    try expectWalkSuffixes(gpa, root, 1, &.{root_file});
+    try expectWalkSuffixes(gpa, root, 2, &.{ first, root_file, last });
+    try expectWalkSuffixes(gpa, root, 0, &.{ first, nested, root_file, last });
 }
 
 fn expectWalkSuffixes(
@@ -233,6 +233,7 @@ fn expectWalkSuffixes(
     try walk(std.testing.io, gpa, &.{root}, &found, null, null, null, max_depth, 0);
     try std.testing.expectEqual(suffixes.len, found.items.len);
     for (suffixes, found.items) |suffix, path| {
-        try std.testing.expect(std.mem.endsWith(u8, path, suffix));
+        try std.testing.expect(std.mem.startsWith(u8, path, root));
+        try std.testing.expectEqualStrings(suffix, path[root.len..]);
     }
 }
