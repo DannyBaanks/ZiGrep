@@ -556,6 +556,46 @@ test "emisores JSON: paths y contenido malformados quedan en UTF-8 válido" {
     try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
 }
 
+test "JSONL: paths con comillas, controles, separadores y bytes inválidos en ambos dialectos" {
+    const gpa = std.testing.allocator;
+    const path = "nested/quote\"\\backslash/tab\tcr\rline\ncontrol\x01/unicode=ñ/ls=\xe2\x80\xa8/ps=\xe2\x80\xa9/bad\xff.txt";
+    const escaped_path = "nested/quote\\\"\\\\backslash/tab\\tcr\\rline\\ncontrol\\u0001/unicode=ñ/ls=\xe2\x80\xa8/ps=\xe2\x80\xa9/bad\\u00ff.txt";
+    const ev: LineEvent = .{
+        .path = path,
+        .line_no = 1,
+        .line_start = 0,
+        .line_bytes = "HIT",
+        .span = .{ .start = 0, .end = 3 },
+        .kind = .match,
+        .text = "HIT",
+    };
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try emitLineEvent(&out, gpa, ev);
+    const normal_expected = try std.fmt.allocPrint(gpa,
+        "{{\"schema\":\"zgrep/1\",\"type\":\"match\",\"path\":\"{s}\",\"line\":1,\"column\":1,\"byte_start\":0,\"byte_end\":3,\"match\":\"HIT\",\"text\":\"HIT\",\"inverted\":false}}\n",
+        .{escaped_path},
+    );
+    defer gpa.free(normal_expected);
+    try std.testing.expectEqualStrings(normal_expected, out.items);
+    try expectJsonlValid(gpa, out.items);
+
+    out.clearRetainingCapacity();
+    compact = true;
+    defer compact = false;
+    try out.appendSlice(gpa, compact_stream_header);
+    try emitCompactFileHeader(&out, gpa, path, null);
+    try emitLineEvent(&out, gpa, ev);
+    const compact_expected = try std.fmt.allocPrint(gpa,
+        "{{\"schema\":\"zgrep/1c\"}}\n{{\"path\":\"{s}\"}}\n[\"m\",1,1,0,3,\"HIT\"]\n",
+        .{escaped_path},
+    );
+    defer gpa.free(compact_expected);
+    try std.testing.expectEqualStrings(compact_expected, out.items);
+    try expectJsonlValid(gpa, out.items);
+}
+
 test "emitLineEvent: match con span, bytes absolutos e inverted=false" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
