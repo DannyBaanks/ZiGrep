@@ -189,6 +189,31 @@ test "PCRE2 references stay local to each pattern" {
     try std.testing.expect(spans.next() == null);
 }
 
+test "PCRE2 documented lookarounds print only the matched text with -o" {
+    const scan = @import("scan.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var program = try Program.compile(arena.allocator(), &.{"(?<=precio=)\\d+(?= EUR)"}, .{});
+    defer program.deinit();
+    var engine = program.searcher(.{});
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+
+    _ = try scan.scanBuffer(
+        std.testing.allocator,
+        "precio=123 EUR\nprecio=abc EUR\n",
+        &engine,
+        "stdin",
+        false,
+        .lines,
+        .{ .only_matching = true },
+        &out,
+    );
+    try std.testing.expectEqualStrings("123\n", out.items);
+    try std.testing.expect(!program.failed());
+}
+
 test "PCRE2 invalid UTF-8 is a barrier and empty matches advance by scalar" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
