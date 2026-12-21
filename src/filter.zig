@@ -495,12 +495,13 @@ pub fn isPathGlob(pattern: []const u8) bool {
 /// path classification and the common literal-suffix form with the rule so
 /// `*.ext` and `**/*.ext` do not reparse a glob for each file.
 const CliGlob = struct {
+    include: bool,
     pattern: []const u8,
     path: bool,
     suffix: ?[]const u8,
 };
 
-fn compileCliGlob(pattern: []const u8) CliGlob {
+fn compileCliGlob(pattern: []const u8, include: bool) CliGlob {
     const path = isPathGlob(pattern);
     const prefix: []const u8 = if (std.mem.startsWith(u8, pattern, "**/*")) "**/*" else if (!path and std.mem.startsWith(u8, pattern, "*")) "*" else "";
     var suffix: ?[]const u8 = null;
@@ -515,7 +516,7 @@ fn compileCliGlob(pattern: []const u8) CliGlob {
         }
         if (plain) suffix = tail;
     }
-    return .{ .pattern = pattern, .path = path, .suffix = suffix };
+    return .{ .include = include, .pattern = pattern, .path = path, .suffix = suffix };
 }
 
 fn matchesCliGlob(rule: CliGlob, name: []const u8, rel: ?[]const u8) bool {
@@ -541,8 +542,8 @@ pub const FilterEngine = struct {
     excluded_dirs: std.ArrayList([]const u8),
     excluded_exts: std.ArrayList([]const u8),
     included_exts: std.ArrayList([]const u8),
-    excluded_patterns: std.ArrayList(CliGlob),
-    included_patterns: std.ArrayList(CliGlob),
+    patterns: std.ArrayList(CliGlob) = .empty,
+    has_include_pattern: bool = false,
     /// Exact file names from the type registry (`Dockerfile`, `Makefile`):
     /// they are not extensions, so `matchesExt` (which needs a '.' before the
     /// extension) never matched them and `-t docker` missed `Dockerfile`.
@@ -568,8 +569,6 @@ pub const FilterEngine = struct {
             .excluded_dirs = .empty,
             .excluded_exts = .empty,
             .included_exts = .empty,
-            .excluded_patterns = .empty,
-            .included_patterns = .empty,
             .excluded_names = .empty,
             .included_names = .empty,
         };
@@ -582,10 +581,8 @@ pub const FilterEngine = struct {
         self.excluded_exts.deinit(self.gpa);
         for (self.included_exts.items) |item| self.gpa.free(item);
         self.included_exts.deinit(self.gpa);
-        for (self.excluded_patterns.items) |item| self.gpa.free(item.pattern);
-        self.excluded_patterns.deinit(self.gpa);
-        for (self.included_patterns.items) |item| self.gpa.free(item.pattern);
-        self.included_patterns.deinit(self.gpa);
+        for (self.patterns.items) |item| self.gpa.free(item.pattern);
+        self.patterns.deinit(self.gpa);
         for (self.excluded_names.items) |item| self.gpa.free(item);
         self.excluded_names.deinit(self.gpa);
         for (self.included_names.items) |item| self.gpa.free(item);
@@ -644,20 +641,33 @@ pub const FilterEngine = struct {
         try self.included_names.append(self.gpa, dup);
     }
 
-    pub fn addExcludedPattern(self: *FilterEngine, pattern: []const u8) !void {
+    fn addPattern(self: *FilterEngine, pattern: []const u8, include: bool) !void {
         const dup = try self.gpa.dupe(u8, pattern);
         errdefer self.gpa.free(dup);
-        const rule = compileCliGlob(dup);
+        const rule = compileCliGlob(dup, include);
+        try self.patterns.append(self.gpa, rule);
         if (rule.path) self.has_path_patterns = true;
-        try self.excluded_patterns.append(self.gpa, rule);
+        if (include) self.has_include_pattern = true;
+    }
+
+    pub fn addExcludedPattern(self: *FilterEngine, pattern: []const u8) !void {
+        try self.addPattern(pattern, false);
     }
 
     pub fn addIncludedPattern(self: *FilterEngine, pattern: []const u8) !void {
-        const dup = try self.gpa.dupe(u8, pattern);
-        errdefer self.gpa.free(dup);
-        const rule = compileCliGlob(dup);
-        if (rule.path) self.has_path_patterns = true;
-        try self.included_patterns.append(self.gpa, rule);
+        try self.addPattern(pattern, true);
+    }
+
+    // The last matching CLI glob wins. An include still restricts unmatched
+    // names, and a positive match cannot bypass ignore rules or type filters.
+    fn excludedByGlob(self: *const FilterEngine, name: []const u8, rel: ?[]const u8) bool {
+        var i = self.patterns.items.len;
+        while (i > 0) {
+            i -= 1;
+            const rule = self.patterns.items[i];
+            if (matchesCliGlob(rule, name, rel)) return !rule.include;
+        }
+        return self.has_include_pattern;
     }
 
     /// Which ignore files a directory holds. A walker that has already listed
@@ -947,14 +957,10 @@ pub const FilterEngine = struct {
             if (std.mem.eql(u8, file_name, n)) return true;
         }
 
-        for (self.excluded_patterns.items) |rule| {
-            if (matchesCliGlob(rule, file_name, rel)) return true;
-        }
-
+        if (self.excludedByGlob(file_name, rel)) return true;
         if (ignoredByRules(node, dir, file_name, false)) return true;
 
-        // If specific extensions or patterns were requested via --include,
-        // any file not matching at least one is excluded:
+        // Explicit file types and extensions form a separate allowlist.
         if (self.included_exts.items.len > 0 or self.included_names.items.len > 0) {
             var matched = false;
             for (self.included_exts.items) |ext| {
@@ -965,17 +971,6 @@ pub const FilterEngine = struct {
             }
             for (self.included_names.items) |n| {
                 if (std.mem.eql(u8, file_name, n)) matched = true;
-            }
-            if (!matched) return true;
-        }
-
-        if (self.included_patterns.items.len > 0) {
-            var matched = false;
-            for (self.included_patterns.items) |rule| {
-                if (matchesCliGlob(rule, file_name, rel)) {
-                    matched = true;
-                    break;
-                }
             }
             if (!matched) return true;
         }
