@@ -3104,7 +3104,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     const spawn_threshold = 32;
     const use_threads = worker_count > 1 and files.items.len > spawn_threshold;
     // Never more workers than files; `--stats` reports what really ran.
-    const used_workers: usize = if (use_threads) @min(worker_count, files.items.len) else 1;
+    var used_workers: usize = if (use_threads) @min(worker_count, files.items.len) else 1;
     // Quiet mode buffers no output, so it needs no run-ahead limit at all —
     // otherwise the cursor would never advance and the workers would deadlock.
     const window: usize = if (opts.mode == .quiet) std.math.maxInt(usize) else 128;
@@ -3191,16 +3191,12 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             if (have_pcre2 and perl != null and perl.?.failed()) return 2;
             if (ctx.found.load(.acquire)) return 0;
         }
-        var threads: std.ArrayList(std.Thread) = .empty;
-        defer threads.deinit(gpa);
-        var spawned: usize = 0;
-        while (spawned < used_workers) : (spawned += 1) {
-            const t = std.Thread.spawn(.{}, worker, .{&ctx}) catch break;
-            threads.append(gpa, t) catch break;
-        }
+        var helpers = kamikaze.Helpers.start(gpa, used_workers, worker, &ctx);
+        defer helpers.join(gpa);
+        used_workers = helpers.workers();
 
         if (opts.mode == .quiet and opts.exec_cmd == null) {
-            for (threads.items) |t| t.join();
+            worker(&ctx);
         } else {
             // Emit in file order while workers run ahead, helping with the
             // work instead of idling.
@@ -3246,7 +3242,6 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
                 }
             }
             out.flush();
-            for (threads.items) |t| t.join();
         }
     }
 

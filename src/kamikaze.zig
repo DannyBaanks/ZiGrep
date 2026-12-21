@@ -45,6 +45,56 @@ pub const Searcher = search.Searcher;
 /// defence for every other caller.
 pub const max_threads: usize = 1024;
 
+/// Both pipelines keep the caller busy. Reserve slots for the other
+/// workers before spawning any, so an allocation failure can never leave
+/// an untracked thread using the scan context after the caller returns.
+pub const Helpers = struct {
+    handles: std.ArrayList(std.Thread) = .empty,
+
+    pub fn start(gpa: Allocator, total: usize, comptime run: anytype, ctx: anytype) Helpers {
+        std.debug.assert(total >= 1);
+        if (total == 1) return .{};
+        var handles = std.ArrayList(std.Thread).initCapacity(gpa, total - 1) catch return .{};
+        for (1..total) |_| {
+            const thread = std.Thread.spawn(.{}, run, .{ctx}) catch break;
+            handles.appendAssumeCapacity(thread);
+        }
+        return .{ .handles = handles };
+    }
+
+    pub fn workers(self: *const Helpers) usize {
+        return self.handles.items.len + 1;
+    }
+
+    pub fn join(self: *Helpers, gpa: Allocator) void {
+        for (self.handles.items) |thread| thread.join();
+        self.handles.deinit(gpa);
+    }
+};
+
+test "worker limit includes caller and allocation failure leaves it alone" {
+    const Counter = std.atomic.Value(usize);
+    const Task = struct {
+        fn count(runs: *Counter) void {
+            _ = runs.fetchAdd(1, .monotonic);
+        }
+
+        fn check(gpa: Allocator, limit: usize) !usize {
+            var runs = Counter.init(0);
+            var helpers = Helpers.start(gpa, limit, count, &runs);
+            const actual = helpers.workers();
+            count(&runs);
+            helpers.join(gpa);
+            try std.testing.expect(actual <= limit);
+            try std.testing.expectEqual(actual, runs.load(.monotonic));
+            return actual;
+        }
+    };
+    try std.testing.expectEqual(1, try Task.check(std.testing.allocator, 1));
+    _ = try Task.check(std.testing.allocator, 4);
+    try std.testing.expectEqual(1, try Task.check(std.testing.failing_allocator, 4));
+}
+
 /// A cluster of regular files within a single directory.
 pub const DirectoryBatch = struct {
     dir_path: [:0]const u8,
@@ -1128,29 +1178,10 @@ pub fn runKamikazePipeline(
     // (55 vs 22 ms user; 2026-11-12).
     const wanted = if (seeded_dirs == 0 and seeded_files > 0) @min(threads_count, seeded_files) else threads_count;
     const actual_workers = @min(@max(1, wanted), max_threads);
-    stats.workers = actual_workers;
-    if (actual_workers == 1) {
-        // Zero-spawn fast path: single thread runs directly on calling thread
-        kamikazeWorker(&ctx);
-    } else {
-        var threads: std.ArrayList(std.Thread) = .empty;
-        defer threads.deinit(gpa);
-
-        var i: usize = 0;
-        while (i < actual_workers) : (i += 1) {
-            const t = std.Thread.spawn(.{}, kamikazeWorker, .{&ctx}) catch break;
-            threads.append(gpa, t) catch break;
-        }
-
-        // If zero threads could be spawned, fallback to running worker logic on current thread
-        if (threads.items.len == 0) {
-            kamikazeWorker(&ctx);
-        } else {
-            for (threads.items) |t| {
-                t.join();
-            }
-        }
-    }
+    var helpers = Helpers.start(gpa, actual_workers, kamikazeWorker, &ctx);
+    kamikazeWorker(&ctx);
+    stats.workers = helpers.workers();
+    helpers.join(gpa);
 
     if (use_uring) {
         // Modo forzado: el usuario pidio uring, no hay decisión que tomar.
