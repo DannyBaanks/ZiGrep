@@ -1243,6 +1243,49 @@ fn naiveAsciiCiFind(hay: []const u8, needle: []const u8, start: usize) ?usize {
     return null;
 }
 
+fn naiveLiteralSpan(hay: []const u8, lits: []const []const u8, word: bool) ?Match {
+    var start: usize = 0;
+    while (start <= hay.len) : (start += 1) {
+        var longest: ?Match = null;
+        for (lits) |lit| {
+            if (lit.len > hay.len - start or !std.mem.eql(u8, hay[start .. start + lit.len], lit)) continue;
+            if (word) {
+                const left_ok = start == 0 or !std.ascii.isAlphanumeric(hay[start - 1]) and hay[start - 1] != '_';
+                const end = start + lit.len;
+                const right_ok = end == hay.len or !std.ascii.isAlphanumeric(hay[end]) and hay[end] != '_';
+                if (!left_ok or !right_ok) continue;
+            }
+            const candidate = Match{ .start = start, .end = start + lit.len };
+            if (longest == null or candidate.end > longest.?.end) longest = candidate;
+        }
+        if (longest) |m| return m;
+    }
+    return null;
+}
+
+test "fixed -o/-w spans: differential leftmost-longest at SIMD edges and EOF" {
+    const pa = std.heap.page_allocator;
+    const lits = [_][]const u8{ "ab", "ababa", "abab", "bab" };
+    const positions = [_]usize{ 31, 32, 33 };
+
+    for ([_]bool{ false, true }) |word| {
+        const s = try build(pa, &lits, .{ .fixed = true, .word = word });
+        try std.testing.expect(s.multi != null);
+        try std.testing.expectEqual(!word, s.multi_exact);
+
+        for (positions) |pos| {
+            var storage: [37]u8 = undefined;
+            @memset(storage[0..pos], if (word) ' ' else 'x');
+            @memcpy(storage[pos .. pos + 4], "abab");
+            const hay = storage[0 .. pos + 4]; // Deliberately no trailing LF.
+            const want = naiveLiteralSpan(hay, &lits, word);
+            const got = s.matchSpan(hay, 0);
+            try std.testing.expectEqual(Match{ .start = pos, .end = pos + 4 }, want.?);
+            try std.testing.expectEqual(want, got);
+        }
+    }
+}
+
 test "skip table: pattern length and per-byte shift" {
     // Horspool: every byte except the last gets n-1-i; the last byte keeps
     // the default n (a zero shift would spin forever).

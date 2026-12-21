@@ -3393,6 +3393,26 @@ test "quiet stdin probes only complete records, not read fragments" {
     try std.testing.expectEqual(@as(?usize, 8), findCompleteQuietStdinMatch(&start_anchor, "foo\nbar\n", &checked, '\n'));
 }
 
+test "quiet stdin probe joins split patterns and handles CRLF records" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+
+    const split_pattern = try search.build(gpa, &.{"needle"}, .{});
+    var checked: usize = 0;
+    try std.testing.expect(findCompleteQuietStdinMatch(&split_pattern, "prefix nee", &checked, '\n') == null);
+    try std.testing.expectEqual(@as(usize, 0), checked);
+    try std.testing.expectEqual(@as(?usize, 14), findCompleteQuietStdinMatch(&split_pattern, "prefix needle\n", &checked, '\n'));
+
+    const crlf_line = try search.build(gpa, &.{"foo$"}, .{ .crlf = true });
+    checked = 0;
+    try std.testing.expectEqual(@as(?usize, 5), findCompleteQuietStdinMatch(&crlf_line, "foo\r\n", &checked, '\n'));
+
+    const empty_crlf_line = try search.build(gpa, &.{"^$"}, .{ .crlf = true });
+    checked = 0;
+    try std.testing.expectEqual(@as(?usize, 2), findCompleteQuietStdinMatch(&empty_crlf_line, "\r\n", &checked, '\n'));
+}
+
 test "quiet stdin excludes the NUL separator from -z matches" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

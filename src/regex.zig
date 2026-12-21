@@ -1753,6 +1753,46 @@ test "regex: cached scanner agrees on absent bytes, anchors and empty matches" {
     }
 }
 
+test "regex: cached scanner agrees for nullable alternatives and optional subexpressions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pats = [_][]const u8{
+        "^a?$",          "^(a|)$",          "(^|a)b?",         "(a|)b",
+        "(a|ab)?b",       "a{0,2}",          "(a?){2}",         "((a?)|b){0,2}",
+        "($|a)*",         "((^|a)b?)*",      "(a|b)?(a|b)?",
+    };
+    const inputs = [_][]const u8{
+        "",       "a",         "b",          "aa",         "ab",       "ba",       "bb",
+        "aba",    "abba",      "a\n\nb\n",   "b\nab\n\n", "ab\x00\n\na", "a\r\nb",
+    };
+    for (pats) |pat| {
+        const prog = try compile(std.heap.page_allocator, try parse(a, pat, plain));
+        const fast = try Dfa.create(std.heap.page_allocator, prog);
+        defer fast.deinit();
+        const ref = try Dfa.create(std.heap.page_allocator, prog);
+        defer ref.deinit();
+        for (inputs) |data| {
+            for ([_]usize{ 0, data.len }) |from| {
+                for ([_]bool{ false, true }) |crlf| {
+                    var fast_nul: ?usize = null;
+                    var ref_nul: ?usize = null;
+                    const want = try ref.firstMatchingLineGeneral(false, data, from, data.len, crlf, &ref_nul);
+                    const got = try fast.firstMatchingLineImpl(false, data, from, data.len, crlf, &fast_nul);
+                    try std.testing.expectEqual(want, got);
+
+                    fast_nul = null;
+                    ref_nul = null;
+                    const want_nul = try ref.firstMatchingLineGeneral(true, data, from, data.len, crlf, &ref_nul);
+                    const got_nul = try fast.firstMatchingLineImpl(true, data, from, data.len, crlf, &fast_nul);
+                    try std.testing.expectEqual(want_nul, got_nul);
+                    try std.testing.expectEqual(ref_nul, fast_nul);
+                }
+            }
+        }
+    }
+}
+
 test "regex: one Dfa serves every mode of the line scanner" {
     // The per-thread Dfa is shared by the plain, NUL-stopping and --crlf
     // scans, so a transition cached by one mode (on NUL or CR) must not
@@ -1892,7 +1932,17 @@ fn testSpan(pattern: []const u8, line: []const u8) !?Span {
     const root = try parse(arena.allocator(), pattern, plain);
     const prog = try compile(std.heap.page_allocator, root);
     const d = try Dfa.create(std.heap.page_allocator, prog);
+    defer d.deinit();
     return d.nextMatch(line, 0, line.len);
+}
+
+test "regex: nullable alternatives and optional repeats keep GNU ERE span positions" {
+    try std.testing.expectEqual(@as(?Span, .{ .start = 1, .end = 3 }), try testSpan("a|aa", "xaaab"));
+    try std.testing.expectEqual(@as(?Span, .{ .start = 1, .end = 3 }), try testSpan("(a|)b", "aab"));
+    try std.testing.expectEqual(@as(?Span, .{ .start = 0, .end = 1 }), try testSpan("^(a|)$", "a"));
+    try std.testing.expectEqual(@as(?Span, .{ .start = 1, .end = 4 }), try testSpan("(a|ab)?b", "aabb"));
+    try std.testing.expectEqual(@as(?Span, .{ .start = 0, .end = 3 }), try testSpan("((a?)|b){0,2}c", "abc"));
+    try std.testing.expectEqual(@as(?Span, .{ .start = 0, .end = 3 }), try testSpan("(a{0,2})b", "aab"));
 }
 
 test "regex: zero-width walks past 64 nodes (nested counted repeats of \\b)" {
