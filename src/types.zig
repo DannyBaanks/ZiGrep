@@ -13,7 +13,7 @@ pub const Type = struct {
 
 pub const registry = [_]Type{
     .{ .name = "asm", .exts = &.{ ".s", ".S", ".asm" } },
-    .{ .name = "bash", .exts = &.{".sh", ".bash", ".zsh"} },
+    .{ .name = "bash", .exts = &.{".sh", ".bash"} },
     .{ .name = "c", .exts = &.{ ".c", ".h", ".H", ".hh", ".hpp", ".hxx" } },
     .{ .name = "clojure", .exts = &.{ ".clj", ".cljs", ".cljc", ".edn" } },
     .{ .name = "cmake", .exts = &.{".cmake"} },
@@ -89,6 +89,19 @@ test "types: lookup and case-insensitive names" {
     try std.testing.expectEqualStrings("py", lookup("PY").?.name);
     try std.testing.expect(lookup("nope") == null);
     try std.testing.expect(lookup("rust").?.exts.len > 0);
+}
+
+test "types: bash does not claim the zsh extension" {
+    var bash_has_bash = false;
+    var bash_has_zsh = false;
+    for (lookup("bash").?.exts) |ext| {
+        bash_has_bash = bash_has_bash or std.mem.eql(u8, ext, ".bash");
+        bash_has_zsh = bash_has_zsh or std.mem.eql(u8, ext, ".zsh");
+    }
+    try std.testing.expect(bash_has_bash);
+    try std.testing.expect(!bash_has_zsh);
+    try std.testing.expectEqualStrings(".zsh", lookup("zsh").?.exts[0]);
+    try std.testing.expectEqualStrings(".zsh", lookup("sh").?.exts[2]);
 }
 
 test "types: --type-list prints every type" {

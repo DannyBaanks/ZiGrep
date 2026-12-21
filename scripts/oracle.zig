@@ -10,10 +10,11 @@
 //!   - Per-file line count (-c)
 //!   - File listing (-l)
 //!   - Quiet early-exit (-q) with exit 0 and exit 1
+//!   - Name and path globs (-g, --glob) and ordered include/exclude rules
 //!   - Kamikaze concurrent swarm (-k) order-independent line equivalence
 //!
 //! Usage:
-//!   zig run scripts/oracle.zig [--target=DIR]
+//!   zig run scripts/oracle.zig -- [--zigrep PATH]
 const std = @import("std");
 const builtin = @import("builtin");
 const common = @import("common.zig");
@@ -283,6 +284,45 @@ const cases = [_]TestCase{
         .rg_args = &.{ "-n", "-F", "--ignore-file=scripts/fixtures/exclude.txt", "Searcher", "src" },
         .expected_exit = 0,
     },
+    // ZiGrep evaluates globs per operand. Only the outer operand can
+    // select the known fixture. Use its contents as the reference once,
+    // independent of ripgrep's choice of base for multiple operands.
+    .{
+        .name = "nested roots keep the outer glob base",
+        .zigrep_args = &.{ "-hF", "-g", "fixtures/*.txt", "search.zig", "scripts", "scripts/fixtures" },
+        .rg_args = &.{ "--no-filename", "-F", "search.zig", "scripts/fixtures/exclude.txt" },
+    },
+    .{
+        .name = "sorted nested roots keep the outer glob base",
+        .zigrep_args = &.{ "--sort", "-hF", "-g", "fixtures/*.txt", "search.zig", "scripts/fixtures", "scripts" },
+        .rg_args = &.{ "--no-filename", "-F", "search.zig", "scripts/fixtures/exclude.txt" },
+    },
+    .{
+        .name = "short -g name glob '*.zig'",
+        .zigrep_args = &.{ "-l", "-g", "*.zig", "-F", "pub const FilterEngine = struct", "src" },
+        .grep_args = &.{ "-rlIF", "--include=*.zig", "pub const FilterEngine = struct", "src" },
+        .rg_args = &.{ "-l", "--glob=*.zig", "-F", "pub const FilterEngine = struct", "src" },
+        .expected_exit = 0,
+    },
+    .{
+        .name = "long --glob path pattern src/**/*.zig",
+        .zigrep_args = &.{ "-q", "--glob", "src/**/*.zig", "-F", "pub const FilterEngine = struct", "." },
+        .rg_args = &.{ "-q", "--glob=src/**/*.zig", "-F", "pub const FilterEngine = struct", "." },
+        .expected_exit = 0,
+        .check_output = false,
+    },
+    .{
+        .name = "include name then exclude path: last rule excludes",
+        .zigrep_args = &.{ "--include=*.zig", "--exclude=**/filter.zig", "-F", "pub const FilterEngine = struct", "src" },
+        .rg_args = &.{ "--glob=*.zig", "--glob=!**/filter.zig", "-F", "pub const FilterEngine = struct", "src" },
+        .expected_exit = 1,
+    },
+    .{
+        .name = "exclude path then include name: last rule includes",
+        .zigrep_args = &.{ "--exclude=**/filter.zig", "--include=*.zig", "-F", "pub const FilterEngine = struct", "src" },
+        .rg_args = &.{ "--glob=!**/filter.zig", "--glob=*.zig", "-F", "pub const FilterEngine = struct", "src" },
+        .expected_exit = 0,
+    },
 };
 
 // These records are created from this source so the differential suite never
@@ -324,6 +364,8 @@ const stable_cases = [_]StableCase{
             &.{ "-nG", bre_interval },
         .rg_args = &.{ "-n", "a{2}" },
     },
+    .{ .name = "BRE treats backslash d as d", .zigrep_args = &.{ "-n", "-G", "\\d" }, .grep_args = &.{ "-nG", "\\d" }, .rg_args = &.{ "-n", "-F", "d" } },
+    .{ .name = "BRE treats backslash D as D", .zigrep_args = &.{ "-n", "-G", "-i", "\\D" }, .grep_args = &.{ "-nGi", "\\D" }, .rg_args = &.{ "-n", "-i", "-F", "D" } },
     .{ .name = "fixed string -F metacharacters", .zigrep_args = &.{ "-n", "-F", "a.*b" }, .grep_args = &.{ "-nF", "a.*b" }, .rg_args = &.{ "-n", "-F", "a.*b" } },
     .{ .name = "whole line -x -F", .zigrep_args = &.{ "-n", "-x", "-F", "red" }, .grep_args = &.{ "-nxF", "red" }, .rg_args = &.{ "-n", "-x", "-F", "red" } },
     .{ .name = "only matches -o", .zigrep_args = &.{ "-n", "-o", "red|blue" }, .grep_args = &.{ "-nEo", "red|blue" }, .rg_args = &.{ "-n", "-o", "red|blue" } },
@@ -395,10 +437,13 @@ fn runCmd(arena: Allocator, io: anytype, argv: []const []const u8) !CmdResult {
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    _ = args;
-
-    // Resolve binary path: prefer zig-out/bin/zigrep, fallback to zig-out/bin/zgrep
-    const exe = blk: {
+    // The build knows the actual install path, including a custom --prefix.
+    // Only a standalone invocation should discover a binary in zig-out.
+    const exe: []const u8 = if (args.len > 1 and std.mem.eql(u8, args[1], "--zigrep")) blk: {
+        if (args.len != 3) return error.ExpectedZigrepPath;
+        try std.Io.Dir.cwd().access(init.io, args[2], .{});
+        break :blk args[2];
+    } else blk: {
         const zigrep = if (builtin.os.tag == .windows) "zig-out/bin/zigrep.exe" else "zig-out/bin/zigrep";
         const zgrep = if (builtin.os.tag == .windows) "zig-out/bin/zgrep.exe" else "zig-out/bin/zgrep";
         if (std.Io.Dir.cwd().access(init.io, zigrep, .{})) |_| break :blk zigrep else |_| {}
@@ -697,9 +742,10 @@ pub fn main(init: std.process.Init) !void {
                 try std.fmt.allocPrint(arena, "{{ printf '{s}'; sleep 1; printf '{s}'; }} 2>/dev/null", .{ sc.input, second })
             else
                 try std.fmt.allocPrint(arena, "printf '{s}'", .{sc.input});
-            const cmd_z = try std.fmt.allocPrint(arena, "{s} | {s} {s}", .{ input_cmd, exe, sc.z_args });
+            // Keep arbitrary install paths out of the shell program.
+            const cmd_z = try std.fmt.allocPrint(arena, "{s} | \"$1\" {s}", .{ input_cmd, sc.z_args });
             const cmd_g = try std.fmt.allocPrint(arena, "{s} | grep {s}", .{ input_cmd, sc.g_args });
-            const z_res = runCmd(arena, init.io, &.{ "sh", "-c", cmd_z }) catch null;
+            const z_res = runCmd(arena, init.io, &.{ "sh", "-c", cmd_z, "oracle", exe }) catch null;
             const g_res = runCmd(arena, init.io, &.{ "sh", "-c", cmd_g }) catch null;
             if (z_res != null and g_res != null and z_res.?.code == g_res.?.code and std.mem.eql(u8, z_res.?.stdout, g_res.?.stdout)) {
                 passed += 1;

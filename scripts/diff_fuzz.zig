@@ -300,8 +300,14 @@ fn printNode(out: *std.ArrayList(u8), a: Allocator, n: *const Node, parent_binds
             .we => "\\>",
         }),
         .short => |c| {
-            try out.append(a, '\\');
-            try out.append(a, c);
+            // The AST denotes a digit set. GNU BRE reads \d and \D as
+            // literal letters, so spell out that set only in basic mode.
+            if (bre and (c == 'd' or c == 'D')) {
+                try out.appendSlice(a, if (c == 'd') "[0-9]" else "[^0-9]");
+            } else {
+                try out.append(a, '\\');
+                try out.append(a, c);
+            }
         },
         .dot => try out.append(a, '.'),
         .bol => try out.append(a, '^'),

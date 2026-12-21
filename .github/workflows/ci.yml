@@ -55,7 +55,8 @@ jobs:
         run: zig build test --summary all
 
       - name: Run pure Zig differential oracle vs GNU grep & ripgrep
-        run: zig build oracle
+        # Exercise a nondefault install path and quoting in stdin tests.
+        run: zig build oracle --prefix "zig-out/oracle cli"
 
       # M3: el lote debe ser byte a byte N procesos separados, y el truncado un
       # prefijo con `omitted` exacto. El corpus no se versiona: se regenera con

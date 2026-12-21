@@ -275,6 +275,25 @@ test "Literal.find preserves overlapping prefixes and byte-based word boundaries
     try std.testing.expectEqual(Literal.Span{ .start = 2, .end = 5 }, equal_bytes.find("\xc3\xa9K!", 1, true, false).?);
 }
 
+test "Literal.find keeps supplementary folds and offsets after truncated UTF-8" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const deseret = (try Literal.init(a, "𐐀")).?;
+    try std.testing.expectEqual(
+        Literal.Span{ .start = 3, .end = 7 },
+        deseret.find("\xf0\x90\x80𐐨!", 0, false, false).?,
+    );
+    try std.testing.expectEqual(@as(?Literal.Span, null), deseret.find("\xf0\x90\x80", 0, false, false));
+
+    const variable_width = (try Literal.init(a, "kΣ")).?;
+    try std.testing.expectEqual(
+        Literal.Span{ .start = 1, .end = 6 },
+        variable_width.find("!Kς?", 0, false, false).?,
+    );
+}
+
 test "Literal.find skips ASCII runs without changing UTF-8 byte offsets or sentinels" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

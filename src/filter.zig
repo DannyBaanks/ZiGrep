@@ -86,6 +86,12 @@ const max_glob_len = 1024;
 /// Caps the brace expansion (a pathological `{a,b}{a,b}...` cannot explode).
 const max_brace_alternatives = 256;
 
+fn classEnd(pat: []const u8, start: usize) ?usize {
+    if (start >= pat.len or pat[start] != '[') return null;
+    const class = classMatch(pat[start..], 0) orelse return null;
+    return start + class.len;
+}
+
 /// Expands the FIRST top-level `{...}` of `rest` into its alternatives, each
 /// appended to `prefix_buf[0..plen]`, and recurses on the remainder.
 fn braceMatch(text: []const u8, rest: []const u8, prefix_buf: *[max_glob_len]u8, plen: usize, budget: *usize) bool {
@@ -98,12 +104,8 @@ fn braceMatch(text: []const u8, rest: []const u8, prefix_buf: *[max_glob_len]u8,
             continue;
         }
         if (rest[i] == '[') {
-            // A class may contain '{' or ',' literally: skip it whole.
-            var j = i + 1;
-            if (j < rest.len and (rest[j] == '!' or rest[j] == '^')) j += 1;
-            if (j < rest.len and rest[j] == ']') j += 1;
-            while (j < rest.len and rest[j] != ']') j += 1;
-            if (j < rest.len) i = j;
+            // A class may contain brace syntax literally: skip it whole.
+            if (classEnd(rest, i)) |end| i = end - 1;
             continue;
         }
         if (rest[i] == '{') {
@@ -126,6 +128,10 @@ fn braceMatch(text: []const u8, rest: []const u8, prefix_buf: *[max_glob_len]u8,
         const c = rest[k];
         if (c == '\\') {
             k += 1;
+            continue;
+        }
+        if (c == '[') {
+            if (classEnd(rest, k)) |end| k = end - 1;
             continue;
         }
         if (c == '{') depth += 1;
@@ -158,6 +164,10 @@ fn braceMatch(text: []const u8, rest: []const u8, prefix_buf: *[max_glob_len]u8,
             const c = body[m];
             if (c == '\\') {
                 m += 1;
+                continue;
+            }
+            if (c == '[') {
+                if (classEnd(body, m)) |end| m = end - 1;
                 continue;
             }
             if (c == '{') depth += 1;
@@ -495,12 +505,14 @@ pub fn isPathGlob(pattern: []const u8) bool {
 /// path classification and the common literal-suffix form with the rule so
 /// `*.ext` and `**/*.ext` do not reparse a glob for each file.
 const CliGlob = struct {
+    include: bool,
+    scope: enum { files, both, dirs } = .files,
     pattern: []const u8,
     path: bool,
     suffix: ?[]const u8,
 };
 
-fn compileCliGlob(pattern: []const u8) CliGlob {
+fn compileCliGlob(pattern: []const u8, include: bool) CliGlob {
     const path = isPathGlob(pattern);
     const prefix: []const u8 = if (std.mem.startsWith(u8, pattern, "**/*")) "**/*" else if (!path and std.mem.startsWith(u8, pattern, "*")) "*" else "";
     var suffix: ?[]const u8 = null;
@@ -515,7 +527,7 @@ fn compileCliGlob(pattern: []const u8) CliGlob {
         }
         if (plain) suffix = tail;
     }
-    return .{ .pattern = pattern, .path = path, .suffix = suffix };
+    return .{ .include = include, .pattern = pattern, .path = path, .suffix = suffix };
 }
 
 fn matchesCliGlob(rule: CliGlob, name: []const u8, rel: ?[]const u8) bool {
@@ -541,8 +553,9 @@ pub const FilterEngine = struct {
     excluded_dirs: std.ArrayList([]const u8),
     excluded_exts: std.ArrayList([]const u8),
     included_exts: std.ArrayList([]const u8),
-    excluded_patterns: std.ArrayList(CliGlob),
-    included_patterns: std.ArrayList(CliGlob),
+    patterns: std.ArrayList(CliGlob) = .empty,
+    has_include_pattern: bool = false,
+    has_dir_globs: bool = false,
     /// Exact file names from the type registry (`Dockerfile`, `Makefile`):
     /// they are not extensions, so `matchesExt` (which needs a '.' before the
     /// extension) never matched them and `-t docker` missed `Dockerfile`.
@@ -568,8 +581,6 @@ pub const FilterEngine = struct {
             .excluded_dirs = .empty,
             .excluded_exts = .empty,
             .included_exts = .empty,
-            .excluded_patterns = .empty,
-            .included_patterns = .empty,
             .excluded_names = .empty,
             .included_names = .empty,
         };
@@ -582,10 +593,8 @@ pub const FilterEngine = struct {
         self.excluded_exts.deinit(self.gpa);
         for (self.included_exts.items) |item| self.gpa.free(item);
         self.included_exts.deinit(self.gpa);
-        for (self.excluded_patterns.items) |item| self.gpa.free(item.pattern);
-        self.excluded_patterns.deinit(self.gpa);
-        for (self.included_patterns.items) |item| self.gpa.free(item.pattern);
-        self.included_patterns.deinit(self.gpa);
+        for (self.patterns.items) |item| self.gpa.free(item.pattern);
+        self.patterns.deinit(self.gpa);
         for (self.excluded_names.items) |item| self.gpa.free(item);
         self.excluded_names.deinit(self.gpa);
         for (self.included_names.items) |item| self.gpa.free(item);
@@ -644,20 +653,44 @@ pub const FilterEngine = struct {
         try self.included_names.append(self.gpa, dup);
     }
 
-    pub fn addExcludedPattern(self: *FilterEngine, pattern: []const u8) !void {
+    fn addPattern(self: *FilterEngine, pattern: []const u8, include: bool, dirs: bool) !void {
         const dup = try self.gpa.dupe(u8, pattern);
         errdefer self.gpa.free(dup);
-        const rule = compileCliGlob(dup);
+        var rule = compileCliGlob(dup, include);
+        if (dirs) rule.scope = if (std.mem.endsWith(u8, dup, "/")) .dirs else .both;
+        try self.patterns.append(self.gpa, rule);
         if (rule.path) self.has_path_patterns = true;
-        try self.excluded_patterns.append(self.gpa, rule);
+        if (include) self.has_include_pattern = true;
+        if (dirs and !include) self.has_dir_globs = true;
+    }
+
+    /// Only -g/--glob interpret a leading ! and participate in directory pruning.
+    pub fn addGlob(self: *FilterEngine, pattern: []const u8) !void {
+        if (pattern.len == 0) return;
+        const negative = pattern.len > 1 and pattern[0] == '!';
+        try self.addPattern(if (negative) pattern[1..] else pattern, !negative, true);
+    }
+
+    pub fn addExcludedPattern(self: *FilterEngine, pattern: []const u8) !void {
+        try self.addPattern(pattern, false, false);
     }
 
     pub fn addIncludedPattern(self: *FilterEngine, pattern: []const u8) !void {
-        const dup = try self.gpa.dupe(u8, pattern);
-        errdefer self.gpa.free(dup);
-        const rule = compileCliGlob(dup);
-        if (rule.path) self.has_path_patterns = true;
-        try self.included_patterns.append(self.gpa, rule);
+        try self.addPattern(pattern, true, false);
+    }
+
+    // The last matching CLI glob wins. An include still restricts unmatched
+    // names, and a positive match cannot bypass ignore rules or type filters.
+    fn excludedByGlob(self: *const FilterEngine, name: []const u8, rel: ?[]const u8, is_dir: bool) bool {
+        var i = self.patterns.items.len;
+        while (i > 0) {
+            i -= 1;
+            const rule = self.patterns.items[i];
+            if (if (is_dir) rule.scope == .files else rule.scope == .dirs) continue;
+            if (matchesCliGlob(rule, name, rel)) return !rule.include;
+        }
+        // Unmatched directories may still contain matching files.
+        return !is_dir and self.has_include_pattern;
     }
 
     /// Which ignore files a directory holds. A walker that has already listed
@@ -847,6 +880,10 @@ pub const FilterEngine = struct {
 
     /// `isDirExcluded` plus the ignore rules of `node` for `dir/dir_name`.
     pub fn isDirExcludedAt(self: *const FilterEngine, node: ?*const IgnoreNode, dir: []const u8, dir_name: []const u8) bool {
+        return self.isDirExcludedFrom(node, dir, dir_name, self.roots);
+    }
+
+    pub fn isDirExcludedFrom(self: *const FilterEngine, node: ?*const IgnoreNode, dir: []const u8, dir_name: []const u8, roots: []const []const u8) bool {
         if (self.skip_hidden and dir_name.len > 0 and dir_name[0] == '.') {
             return true;
         }
@@ -861,6 +898,11 @@ pub const FilterEngine = struct {
             if (globMatch(dir_name, ex)) return true;
         }
 
+        if (self.has_dir_globs) {
+            var buf: [4096]u8 = undefined;
+            const rel = if (self.has_path_patterns) relPathFor(roots, &buf, dir, dir_name) else null;
+            if (self.excludedByGlob(dir_name, rel, true)) return true;
+        }
         return ignoredByRules(node, dir, dir_name, true);
     }
 
@@ -878,18 +920,28 @@ pub const FilterEngine = struct {
 
     /// `isFileExcludedIn` plus the ignore rules of `node`.
     pub fn isFileExcludedAt(self: *const FilterEngine, node: ?*const IgnoreNode, dir: []const u8, file_name: []const u8) bool {
+        return self.isFileExcludedFrom(node, dir, file_name, self.roots);
+    }
+
+    pub fn isFileExcludedFrom(self: *const FilterEngine, node: ?*const IgnoreNode, dir: []const u8, file_name: []const u8, roots: []const []const u8) bool {
         if (!self.has_path_patterns) return self.fileExcluded(node, dir, file_name, null);
         var buf: [4096]u8 = undefined;
-        return self.fileExcluded(node, dir, file_name, self.relPath(&buf, dir, file_name));
+        return self.fileExcluded(node, dir, file_name, relPathFor(roots, &buf, dir, file_name));
     }
 
     /// `dir/name` relative to the longest root that prefixes `dir`, with '/'
     /// separators. null if it does not fit the buffer.
     pub fn relPath(self: *const FilterEngine, buf: []u8, dir: []const u8, name: []const u8) ?[]const u8 {
+        return relPathFor(self.roots, buf, dir, name);
+    }
+
+    // Walkers pass only their own operand. The other operands may be
+    // nested inside it and must not change the meaning of a path glob.
+    fn relPathFor(roots: []const []const u8, buf: []u8, dir: []const u8, name: []const u8) ?[]const u8 {
         var sub: []const u8 = dir;
         var best: usize = 0;
         var found = false;
-        for (self.roots) |root0| {
+        for (roots) |root0| {
             var root = root0;
             while (root.len > 1 and (root[root.len - 1] == '/' or root[root.len - 1] == '\\')) root = root[0 .. root.len - 1];
             if (std.mem.eql(u8, dir, root)) {
@@ -947,14 +999,10 @@ pub const FilterEngine = struct {
             if (std.mem.eql(u8, file_name, n)) return true;
         }
 
-        for (self.excluded_patterns.items) |rule| {
-            if (matchesCliGlob(rule, file_name, rel)) return true;
-        }
-
+        if (self.excludedByGlob(file_name, rel, false)) return true;
         if (ignoredByRules(node, dir, file_name, false)) return true;
 
-        // If specific extensions or patterns were requested via --include,
-        // any file not matching at least one is excluded:
+        // Explicit file types and extensions form a separate allowlist.
         if (self.included_exts.items.len > 0 or self.included_names.items.len > 0) {
             var matched = false;
             for (self.included_exts.items) |ext| {
@@ -965,17 +1013,6 @@ pub const FilterEngine = struct {
             }
             for (self.included_names.items) |n| {
                 if (std.mem.eql(u8, file_name, n)) matched = true;
-            }
-            if (!matched) return true;
-        }
-
-        if (self.included_patterns.items.len > 0) {
-            var matched = false;
-            for (self.included_patterns.items) |rule| {
-                if (matchesCliGlob(rule, file_name, rel)) {
-                    matched = true;
-                    break;
-                }
             }
             if (!matched) return true;
         }
@@ -1086,6 +1123,12 @@ test "globMatch: rg-style globs (braces, **, classes, escapes)" {
     try T.expect(globMatch("x.zig", "*.{zig,py}"));
     try T.expect(globMatch("lib.d.ts", "*.{d.ts,{js,mjs}}"));
     try T.expect(globMatch("a.mjs", "*.{d.ts,{js,mjs}}"));
+    try T.expect(globMatch("comma.a", "*.{[a,b],txt}"));
+    try T.expect(globMatch("comma.b", "*.{[a,b],txt}"));
+    try T.expect(globMatch("comma.txt", "*.{[a,b],txt}"));
+    try T.expect(!globMatch("comma.c", "*.{[a,b],txt}"));
+    try T.expect(globMatch("}", "{[}],x}"));
+    try T.expect(globMatch("x", "{[}],x}"));
     // * does not cross '/', ** does
     try T.expect(!globMatch("src/a.ts", "*.ts"));
     try T.expect(globMatch("src/a.ts", "**/*.ts"));
@@ -1355,4 +1398,24 @@ test "FilterEngine: IgnoreFiles notes pyvenv.cfg and CACHEDIR.TAG and prunes bel
 
     engine.use_defaults = false;
     try std.testing.expect(!engine.shouldPruneMarkedDir(p_venv, 1));
+}
+
+test "glob directory exclusions use relative paths and leave other ancestors traversable" {
+    var engine = FilterEngine.init(std.testing.allocator);
+    defer engine.deinit();
+    engine.roots = &.{"repo"};
+    try engine.addGlob("*.zig");
+    try engine.addGlob("!nested/**");
+    try engine.addGlob("nested/**/*.zig");
+    try std.testing.expect(!engine.isDirExcludedAt(null, "repo", "nested"));
+    try std.testing.expect(engine.isDirExcludedAt(null, "repo/nested", "deep"));
+    try std.testing.expect(!engine.isFileExcludedIn("repo/nested", "keep.zig"));
+    try engine.addGlob("nested/deep/");
+    try std.testing.expect(!engine.isDirExcludedAt(null, "repo/nested", "deep"));
+    try engine.addGlob("!cache/");
+    try std.testing.expect(engine.isDirExcluded("cache"));
+    try engine.addGlob("cache");
+    try std.testing.expect(!engine.isFileExcluded("cache"));
+    try engine.addGlob("!cache/");
+    try std.testing.expect(!engine.isFileExcluded("cache"));
 }

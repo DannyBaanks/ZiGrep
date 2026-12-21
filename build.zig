@@ -93,6 +93,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_oracle = b.addRunArtifact(oracle_exe);
     run_oracle.step.dependOn(cli);
+    run_oracle.addArgs(&.{ "--zigrep", b.getInstallPath(.bin, zigrep_exe.out_filename) });
     const oracle_step = b.step("oracle", "Run differential oracle tests against GNU grep and ripgrep");
     oracle_step.dependOn(&run_oracle.step);
 

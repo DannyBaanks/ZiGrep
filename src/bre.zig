@@ -64,8 +64,23 @@ fn breToEreInto(arena: std.mem.Allocator, pattern: []const u8, out: *std.ArrayLi
                     try out.append(arena, e);
                 },
                 else => {
-                    try out.append(arena, c);
-                    try out.append(arena, e);
+                    // In GNU BRE, a backslash before an otherwise ordinary
+                    // alphanumeric byte quotes nothing: `\d` means `d`, not
+                    // the ERE engine's digit shorthand, and `\t` means `t`,
+                    // not a tab. Preserve the extensions understood by both
+                    // GNU grep and the native engine, plus backreferences; the
+                    // latter still fail with the native engine's documented
+                    // unsupported-escape error.
+                    if (std.ascii.isAlphanumeric(e) and
+                        (e < '1' or e > '9') and
+                        e != 'w' and e != 'W' and e != 's' and e != 'S' and
+                        e != 'b' and e != 'B')
+                    {
+                        try out.append(arena, e);
+                    } else {
+                        try out.append(arena, c);
+                        try out.append(arena, e);
+                    }
                 },
             }
             if (e == '(' or e == '|') {
@@ -234,6 +249,25 @@ test "breToEre: classes are left alone" {
     try std.testing.expectEqualStrings("[[:digit:]]\\+", breToEre(arena.allocator(), "[[:digit:]]+"));
     // A `(` inside a class is a literal in both dialects.
     try std.testing.expectEqualStrings("[(]", breToEre(arena.allocator(), "[(]"));
+}
+
+test "breToEre: ordinary alphanumeric escapes are literal" {
+    const a = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "\\d", "d" },
+        .{ "\\t", "t" },
+        .{ "\\n", "n" },
+        .{ "\\0", "0" },
+        .{ "\\w", "\\w" },
+        .{ "\\s", "\\s" },
+        .{ "\\b", "\\b" },
+        .{ "\\1", "\\1" },
+    };
+    for (cases) |c| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        try std.testing.expectEqualStrings(c[1], breToEre(arena.allocator(), c[0]));
+    }
 }
 
 test "breToEre: anchors are contextual and literal punctuation does not open a branch" {

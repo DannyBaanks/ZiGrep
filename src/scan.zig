@@ -172,18 +172,30 @@ pub fn decodeUtf16ToUtf8(gpa: Allocator, raw: []const u8, is_le: bool) Allocator
     // consume the prefix when it is actually present; otherwise the old
     // unconditional skip silently dropped the first code unit.
     var i: usize = if (isUtf16Bom(raw) != null) 2 else 0;
-    while (i + 1 < raw.len) : (i += 2) {
+    while (i + 1 < raw.len) {
         const u = if (is_le)
             @as(u16, raw[i]) | (@as(u16, raw[i + 1]) << 8)
         else
             @as(u16, raw[i + 1]) | (@as(u16, raw[i]) << 8);
-        if (u < 0x80) {
-            try out.append(gpa, @intCast(u));
+        var codepoint: u21 = u;
+        if (u >= 0xD800 and u <= 0xDBFF and raw.len - i >= 4) {
+            const low = if (is_le)
+                @as(u16, raw[i + 2]) | (@as(u16, raw[i + 3]) << 8)
+            else
+                @as(u16, raw[i + 3]) | (@as(u16, raw[i + 2]) << 8);
+            if (low >= 0xDC00 and low <= 0xDFFF) {
+                codepoint = 0x10000 + (@as(u21, u - 0xD800) << 10) + @as(u21, low - 0xDC00);
+                i += 2;
+            }
+        }
+        if (codepoint < 0x80) {
+            try out.append(gpa, @intCast(codepoint));
         } else {
             var buf: [4]u8 = undefined;
-            const len = std.unicode.utf8Encode(@intCast(u), &buf) catch 0;
+            const len = std.unicode.utf8Encode(codepoint, &buf) catch 0;
             if (len > 0) try out.appendSlice(gpa, buf[0..len]);
         }
+        i += 2;
     }
     return out.toOwnedSlice(gpa);
 }
@@ -1357,9 +1369,18 @@ fn scanBufferCount(data: []const u8, searcher: *const Searcher, config: ScanConf
     const fused = config.late_nul_from != null and searcher.supportsFindOrNul();
     res.nul_handled = fused;
 
+    // Logs often repeat the same short header through the first literal hit.
+    // Matching every byte through that hit preserves any skipped records,
+    // proves the offset is still the first hit and respects the NUL cutoff.
+    // Limit the speculative comparison to one 32-byte block.
+    const can_repeat = searcher.kind == .literal and searcher.needle.len != 0 and
+        !searcher.word and !searcher.icase and searcher.wide == null;
+    var prefix: []const u8 = "";
     var pos: usize = 0;
     while (pos < data.len) {
-        const m = if (fused) blk: {
+        const m = if (prefix.len != 0 and std.mem.startsWith(u8, data[pos..], prefix))
+            pos + (prefix.len - searcher.needle.len)
+        else if (fused) blk: {
             const h = searcher.findOrNul(data, pos) orelse break;
             if (h.nul) {
                 res.nul_cut = if (std.mem.findScalarLast(u8, data[0..h.pos], sep)) |last| last + 1 else 0;
@@ -1382,6 +1403,10 @@ fn scanBufferCount(data: []const u8, searcher: *const Searcher, config: ScanConf
         if (config.max_count) |mc| if (res.lines >= mc) break;
 
         if (raw_end >= data.len) break;
+        prefix = if (can_repeat and m - pos + searcher.needle.len <= 32)
+            data[pos .. m + searcher.needle.len]
+        else
+            "";
         pos = raw_end + 1;
     }
     return res;
@@ -2693,6 +2718,54 @@ test "searchBytes: UTF-16 without a BOM keeps the first code unit" {
     }
 }
 
+test "searchBytes: UTF-16 surrogate pairs keep -Fi, -o and -c parity with UTF-8" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const matcher = try search.build(arena.allocator(), &.{"𐐨"}, .{ .fixed = true, .icase = true });
+
+    // Two Deseret capital letters: one on a CRLF line and one on an EOF line
+    // without LF. Each is the UTF-16 pair D801 DC00 (LE or BE).
+    const utf8 = "x 𐐀\r\nY 𐐀";
+    const utf16le = [_]u8{
+        0xFF, 0xFE, 'x', 0, ' ', 0, 0x01, 0xD8, 0x00, 0xDC, '\r', 0, '\n', 0,
+        'Y', 0, ' ', 0, 0x01, 0xD8, 0x00, 0xDC,
+    };
+    const utf16be = [_]u8{
+        0xFE, 0xFF, 0, 'x', 0, ' ', 0xD8, 0x01, 0xDC, 0x00, 0, '\r', 0, '\n',
+        0, 'Y', 0, ' ', 0xD8, 0x01, 0xDC, 0x00,
+    };
+    const cases = [_][]const u8{
+        utf8,
+        &utf16le,
+        &utf16be,
+    };
+    const requests = [_]struct {
+        mode: Mode,
+        only_matching: bool,
+        expected: []const u8,
+    }{
+        .{ .mode = .lines, .only_matching = false, .expected = "x 𐐀\r\nY 𐐀\n" },
+        .{ .mode = .lines, .only_matching = true, .expected = "𐐀\n𐐀\n" },
+        .{ .mode = .count, .only_matching = false, .expected = "" },
+    };
+
+    for (cases) |raw| {
+        for (requests) |request| {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            const result = try searchBytes(gpa, raw, &matcher, "f", false, request.mode, false, .{
+                .encoding = .auto,
+                .crlf = true,
+                .only_matching = request.only_matching,
+            }, &out);
+            try std.testing.expect(result.br.matched);
+            try std.testing.expectEqual(@as(usize, 2), result.br.lines);
+            try std.testing.expectEqualStrings(request.expected, out.items);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests: -A / -B / -C context, --no-line-number, -Z, and their interaction
 // with -v and -m. Every expected output here was captured from GNU grep 3.11
@@ -3139,6 +3212,139 @@ test "finishFile: sin salida del fichero no hay provenance (no se hashea)" {
 fn runBytes(data: []const u8, needle: []const u8, mode: Mode, allow_binary: bool, config: ScanConfig, out: *std.ArrayList(u8)) !TextScan {
     const searcher = Searcher.init(needle, .auto);
     return searchBytes(std.testing.allocator, data, &searcher, "f", false, mode, allow_binary, config, out);
+}
+
+fn referenceCountByRecord(data: []const u8, searcher: *const Searcher, config: ScanConfig) usize {
+    const sep = recordSep(config);
+    var count: usize = 0;
+    var start: usize = 0;
+    while (start < data.len) {
+        const end = std.mem.findScalarPos(u8, data, start, sep) orelse data.len;
+        var selected = searcher.find(data[start..end], 0) != null;
+        if (config.invert) selected = !selected;
+        if (selected) {
+            count += 1;
+            if (config.max_count) |mc| if (count >= mc) break;
+        }
+        if (end == data.len) break;
+        start = end + 1;
+    }
+    return count;
+}
+
+fn expectCountMatchesRecordReference(data: []const u8, searcher: *const Searcher, config: ScanConfig) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    const result = try scanBuffer(std.testing.allocator, data, searcher, "f", false, .count, config, &out);
+    const expected = referenceCountByRecord(data, searcher, config);
+    try std.testing.expectEqual(expected, result.lines);
+    try std.testing.expectEqual(expected != 0, result.matched);
+}
+
+test "scanBufferCount agrees with a per-record reference at prefix and mode boundaries" {
+    const literal = Searcher.init("needle", .auto);
+
+    // The reusable prefix includes every byte through the first literal hit.
+    // Exercise the 31/32 byte limit and the first byte beyond it, while
+    // changing headers both before and after matching records.
+    inline for (.{ 31, 32, 33 }) |prefix_len| {
+        var data: std.ArrayList(u8) = .empty;
+        defer data.deinit(std.testing.allocator);
+        const header_len = prefix_len - "needle".len;
+        for (0..header_len) |_| try data.append(std.testing.allocator, 'H');
+        try data.appendSlice(std.testing.allocator, "needle first\n");
+        for (0..header_len) |_| try data.append(std.testing.allocator, 'H');
+        try data.appendSlice(std.testing.allocator, "needle tail needle\n");
+        try data.append(std.testing.allocator, 'J');
+        for (1..header_len) |_| try data.append(std.testing.allocator, 'H');
+        try data.appendSlice(std.testing.allocator, "needle changed header\n");
+        try data.append(std.testing.allocator, 'J');
+        for (1..header_len) |_| try data.append(std.testing.allocator, 'H');
+        try data.appendSlice(std.testing.allocator, "needle final");
+        try std.testing.expectEqual(@as(usize, 4), referenceCountByRecord(data.items, &literal, .{}));
+        try expectCountMatchesRecordReference(data.items, &literal, .{});
+    }
+
+    // -m caps matching records; -w and -x use their own match semantics.
+    try expectCountMatchesRecordReference("miss\nneedle one\nneedle two\nneedle three", &literal, .{ .max_count = 2 });
+    try expectCountMatchesRecordReference("needle\r\nmiss\r\nneedle", &literal, .{ .crlf = true });
+    var word = literal;
+    word.word = true;
+    try expectCountMatchesRecordReference("needle\nxneedle\nneedle_x\n!needle!\n", &word, .{});
+
+    const whole_line = try search.build(std.heap.page_allocator, &.{"needle"}, .{ .fixed = true, .line = true });
+    try expectCountMatchesRecordReference("needle\nxneedle\nneedle \nneedle", &whole_line, .{});
+
+    // -a treats NUL as ordinary data, -z makes it the record separator, and
+    // inversion selects the records that do not contain the literal.
+    {
+        const data = "before\x00needle\nneedle\n";
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(std.testing.allocator);
+        const text = try runBytes(data, "needle", .count, true, .{}, &out);
+        try std.testing.expect(!text.binary);
+        try std.testing.expectEqual(referenceCountByRecord(data, &literal, .{}), text.br.lines);
+    }
+    const null_data = try search.build(std.heap.page_allocator, &.{"needle"}, .{ .fixed = true, .null_data = true });
+    try expectCountMatchesRecordReference("needle\ninside\x00other needle\x00none", &null_data, .{ .null_data = true });
+    try expectCountMatchesRecordReference("needle\nnone\nneedle too\nother", &literal, .{ .invert = true });
+}
+
+test "scanBufferCount checks late NUL after reusing a repeated prefix" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const data = ("x" ** binary_probe_bytes) ++ "\nneedle seed\nhdr=needle first\nhdr=needle\x00hidden\nhdr=needle after";
+    const result = try runBytes(data, "needle", .count, false, .{}, &out);
+    const nul = std.mem.findScalar(u8, data, 0).?;
+    const cut = (std.mem.findScalarLast(u8, data[0..nul], '\n') orelse unreachable) + 1;
+    try std.testing.expectEqual(@as(usize, 2), result.br.lines);
+    try std.testing.expectEqual(@as(?usize, cut), result.br.nul_cut);
+    try std.testing.expectEqual(cut, result.searched);
+
+    // -a keeps both the matching record containing NUL and later records.
+    const allowed = try runBytes(data, "needle", .count, true, .{}, &out);
+    try std.testing.expectEqual(@as(usize, 4), allowed.br.lines);
+    try std.testing.expectEqual(data.len, allowed.searched);
+}
+
+test "searchBytes: repeated prefixes still respect record limits, word boundaries and late NULs" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const records = "event one\nevent two event\nother event\n\nevent\neventual\nev";
+    const counted = try runBytes(records, "event", .count, true, .{}, &out);
+    try std.testing.expectEqual(5, counted.br.lines);
+    const limited = try runBytes(records, "event", .count, true, .{ .max_count = 2 }, &out);
+    try std.testing.expectEqual(2, limited.br.lines);
+    var word = Searcher.init("event", .auto);
+    word.word = true;
+    const words = try searchBytes(gpa, records, &word, "f", false, .count, true, .{}, &out);
+    try std.testing.expectEqual(4, words.br.lines);
+
+    const before = ("x" ** binary_probe_bytes) ++ "\nevent one\nevent two\n";
+    inline for (.{ "event\x00", "eve\x00nt", "other\x00event" }) |last| {
+        const data = before ++ last ++ "\nevent";
+        const cut = try runBytes(data, "event", .count, false, .{}, &out);
+        try std.testing.expectEqual(2, cut.br.lines);
+        try std.testing.expectEqual(before.len, cut.searched);
+    }
+}
+
+test "searchBytes: a repeated literal offset must also match the preceding bytes" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    // A hit at the previous offset can hide an earlier, separate record.
+    const prefix = "header=hit\nheader=hit\n";
+    const changed = try runBytes(prefix ++ "hit\n...hit\nheader=hit", "hit", .count, true, .{}, &out);
+    try std.testing.expectEqual(5, changed.br.lines);
+
+    // The same offset can also land beyond the binary cutoff.
+    const before = ("x" ** binary_probe_bytes) ++ "\n" ++ prefix;
+    const cut = try runBytes(before ++ "head\x00r=hit\nheader=hit", "hit", .count, false, .{}, &out);
+    try std.testing.expectEqual(2, cut.br.lines);
+    try std.testing.expectEqual(before.len, cut.searched);
 }
 
 test "searchBytes: -Fic counts long ASCII and Unicode equivalents before a late NUL" {

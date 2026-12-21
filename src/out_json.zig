@@ -18,7 +18,8 @@
 //! M1 del plan agent-native (`planes/zigrep-agent-native.md`).
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Match = @import("search.zig").Match;
+const search = @import("search.zig");
+const Match = search.Match;
 
 pub const schema = "zgrep/1";
 const json_prefix = "{\"schema\":\"zgrep/1\",";
@@ -454,6 +455,57 @@ fn expectJsonlValid(gpa: Allocator, bytes: []const u8) !void {
     }
 }
 
+fn expectSpanInInput(input: []const u8, line_start: usize, line: []const u8, span: Match) !void {
+    try std.testing.expect(span.start <= span.end and span.end <= line.len);
+    try std.testing.expectEqualStrings(line, input[line_start .. line_start + line.len]);
+    try std.testing.expectEqualStrings(
+        line[span.start..span.end],
+        input[line_start + span.start .. line_start + span.end],
+    );
+}
+
+const JsonTestRecord = struct { line_no: usize, line_start: usize, line: []const u8 };
+
+fn emitSearchRows(
+    out: *std.ArrayList(u8),
+    gpa: Allocator,
+    matcher: *const search.Searcher,
+    input: []const u8,
+    records: []const JsonTestRecord,
+    occurrences: bool,
+) !void {
+    for (records) |record| {
+        if (occurrences) {
+            var matches = try matcher.spanIterator(gpa, record.line, 0);
+            defer matches.deinit();
+            while (matches.next()) |span| {
+                try expectSpanInInput(input, record.line_start, record.line, span);
+                try emitLineEvent(out, gpa, .{
+                    .path = "case.bin",
+                    .line_no = record.line_no,
+                    .line_start = record.line_start,
+                    .line_bytes = record.line,
+                    .span = span,
+                    .kind = .occurrence,
+                    .text = record.line[span.start..span.end],
+                });
+            }
+        } else {
+            const span = matcher.matchSpan(record.line, 0).?;
+            try expectSpanInInput(input, record.line_start, record.line, span);
+            try emitLineEvent(out, gpa, .{
+                .path = "case.bin",
+                .line_no = record.line_no,
+                .line_start = record.line_start,
+                .line_bytes = record.line,
+                .span = span,
+                .kind = .match,
+                .text = record.line,
+            });
+        }
+    }
+}
+
 test "appendJsonString: escapes los caracteres JSON" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
@@ -504,6 +556,46 @@ test "emisores JSON: paths y contenido malformados quedan en UTF-8 válido" {
     try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
 }
 
+test "JSONL: paths con comillas, controles, separadores y bytes inválidos en ambos dialectos" {
+    const gpa = std.testing.allocator;
+    const path = "nested/quote\"\\backslash/tab\tcr\rline\ncontrol\x01/unicode=ñ/ls=\xe2\x80\xa8/ps=\xe2\x80\xa9/bad\xff.txt";
+    const escaped_path = "nested/quote\\\"\\\\backslash/tab\\tcr\\rline\\ncontrol\\u0001/unicode=ñ/ls=\xe2\x80\xa8/ps=\xe2\x80\xa9/bad\\u00ff.txt";
+    const ev: LineEvent = .{
+        .path = path,
+        .line_no = 1,
+        .line_start = 0,
+        .line_bytes = "HIT",
+        .span = .{ .start = 0, .end = 3 },
+        .kind = .match,
+        .text = "HIT",
+    };
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try emitLineEvent(&out, gpa, ev);
+    const normal_expected = try std.fmt.allocPrint(gpa,
+        "{{\"schema\":\"zgrep/1\",\"type\":\"match\",\"path\":\"{s}\",\"line\":1,\"column\":1,\"byte_start\":0,\"byte_end\":3,\"match\":\"HIT\",\"text\":\"HIT\",\"inverted\":false}}\n",
+        .{escaped_path},
+    );
+    defer gpa.free(normal_expected);
+    try std.testing.expectEqualStrings(normal_expected, out.items);
+    try expectJsonlValid(gpa, out.items);
+
+    out.clearRetainingCapacity();
+    compact = true;
+    defer compact = false;
+    try out.appendSlice(gpa, compact_stream_header);
+    try emitCompactFileHeader(&out, gpa, path, null);
+    try emitLineEvent(&out, gpa, ev);
+    const compact_expected = try std.fmt.allocPrint(gpa,
+        "{{\"schema\":\"zgrep/1c\"}}\n{{\"path\":\"{s}\"}}\n[\"m\",1,1,0,3,\"HIT\"]\n",
+        .{escaped_path},
+    );
+    defer gpa.free(compact_expected);
+    try std.testing.expectEqualStrings(compact_expected, out.items);
+    try expectJsonlValid(gpa, out.items);
+}
+
 test "emitLineEvent: match con span, bytes absolutos e inverted=false" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
@@ -521,6 +613,82 @@ test "emitLineEvent: match con span, bytes absolutos e inverted=false" {
         \\{"schema":"zgrep/1","type":"match","path":"a.txt","line":2,"column":5,"byte_start":14,"byte_end":17,"match":"cat","text":"the cat sat","inverted":false}
         \\
     , out.items);
+}
+
+test "emitLineEvent: -i y -o preservan spans reales con Unicode variable, CRLF y UTF-8 inválido" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const searcher = try search.build(arena.allocator(), &.{"k"}, .{ .fixed = true, .icase = true });
+
+    // Bytes reales: K son tres bytes, K/k uno; la segunda línea empieza tras
+    // CRLF y contiene un byte inválido antes de las coincidencias.
+    const input = "pre \xE2\x84\xAA Kk \xFF\r\n\xCE\xBB\xFFk\xE2\x84\xAA\r\n";
+    const line1 = input[0..13];
+    const line2 = input[14..22];
+    const records = [_]JsonTestRecord{
+        .{ .line_no = 1, .line_start = 0, .line = line1 },
+        .{ .line_no = 2, .line_start = 14, .line = line2 },
+    };
+    const first1 = searcher.matchSpan(line1, 0).?;
+    const first2 = searcher.matchSpan(line2, 0).?;
+    try std.testing.expectEqual(Match{ .start = 4, .end = 7 }, first1);
+    try std.testing.expectEqual(Match{ .start = 3, .end = 4 }, first2);
+    try expectSpanInInput(input, 0, line1, first1);
+    try expectSpanInInput(input, 14, line2, first2);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try emitSearchRows(&out, gpa, &searcher, input, &records, false);
+    try std.testing.expectEqualStrings(
+        \\{"schema":"zgrep/1","type":"match","path":"case.bin","line":1,"column":5,"byte_start":4,"byte_end":7,"match":"K","text":"pre K Kk \u00ff\r","inverted":false}
+        \\{"schema":"zgrep/1","type":"match","path":"case.bin","line":2,"column":4,"byte_start":17,"byte_end":18,"match":"k","text":"λ\u00ffkK\r","inverted":false}
+        \\
+    , out.items);
+    try expectJsonlValid(gpa, out.items);
+
+    out.clearRetainingCapacity();
+    try emitSearchRows(&out, gpa, &searcher, input, &records, true);
+    try std.testing.expectEqualStrings(
+        \\{"schema":"zgrep/1","type":"occurrence","path":"case.bin","line":1,"column":5,"byte_start":4,"byte_end":7,"match":"K","text":"K","inverted":false}
+        \\{"schema":"zgrep/1","type":"occurrence","path":"case.bin","line":1,"column":9,"byte_start":8,"byte_end":9,"match":"K","text":"K","inverted":false}
+        \\{"schema":"zgrep/1","type":"occurrence","path":"case.bin","line":1,"column":10,"byte_start":9,"byte_end":10,"match":"k","text":"k","inverted":false}
+        \\{"schema":"zgrep/1","type":"occurrence","path":"case.bin","line":2,"column":4,"byte_start":17,"byte_end":18,"match":"k","text":"k","inverted":false}
+        \\{"schema":"zgrep/1","type":"occurrence","path":"case.bin","line":2,"column":5,"byte_start":18,"byte_end":21,"match":"K","text":"K","inverted":false}
+        \\
+    , out.items);
+    try expectJsonlValid(gpa, out.items);
+
+    compact = true;
+    defer compact = false;
+    out.clearRetainingCapacity();
+    try out.appendSlice(gpa, compact_stream_header);
+    try emitCompactFileHeader(&out, gpa, "case.bin", null);
+    try emitSearchRows(&out, gpa, &searcher, input, &records, false);
+    try std.testing.expectEqualStrings(
+        \\{"schema":"zgrep/1c"}
+        \\{"path":"case.bin"}
+        \\["m",1,5,4,3,"pre K Kk \u00ff\r"]
+        \\["m",2,4,17,1,"λ\u00ffkK\r"]
+        \\
+    , out.items);
+    try expectJsonlValid(gpa, out.items);
+
+    out.clearRetainingCapacity();
+    try out.appendSlice(gpa, compact_stream_header);
+    try emitCompactFileHeader(&out, gpa, "case.bin", null);
+    try emitSearchRows(&out, gpa, &searcher, input, &records, true);
+    try std.testing.expectEqualStrings(
+        \\{"schema":"zgrep/1c"}
+        \\{"path":"case.bin"}
+        \\["o",1,5,4,3,"K","K"]
+        \\["o",1,9,8,1,"K","K"]
+        \\["o",1,10,9,1,"k","k"]
+        \\["o",2,4,17,1,"k","k"]
+        \\["o",2,5,18,3,"K","K"]
+        \\
+    , out.items);
+    try expectJsonlValid(gpa, out.items);
 }
 
 test "emitLineEvent: -o repite spans con offsets de byte tras UTF-8 y CRLF" {

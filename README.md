@@ -16,7 +16,7 @@ JSON output designed for programmatic consumers such as coding agents.
   Correctness is checked in CI against GNU grep and ripgrep. The benchmarks below
   are Linux-only and make no claim about Windows performance.
 
-The latest release is `v0.3.3`. The `main` branch is `0.5.0-dev`.
+The latest release is `v0.3.3`. The `main` branch is `0.6.0-dev`.
 
 ```sh
 zigrep "Searcher" src/                  # literal search over a tree
@@ -192,6 +192,8 @@ how ZiGrep works and let you tune it.
 | `--io-engine=auto\|sync\|uring`, `--uring` | How files are read on Linux. `auto` probes the page cache with the first read and switches to `io_uring` when the tree is cold. |
 | `--algo auto\|bmh\|memchr` | Picks the literal-search algorithm. |
 | `--stats` | Prints timing, throughput and which path ran to stderr. |
+| `-g`, `--glob` | Select files by glob. For example, `-g '*.zig' -g '!vendor/'` skips vendor directories. The last matching glob wins. |
+| `--include`, `--exclude`, `--exclude-from` | Apply file globs in command-line order. Type filters and ignore rules still apply. |
 | `--include-ext`, `--exclude-ext` | Filter by extension list (`--include-ext=zig,py`). |
 | `-X`, `--exec CMD` | Runs `CMD` for every file with a match; `{}` is replaced by the path. |
 | `--cache` | Finds Zig build caches on disk, says which are safe to delete, and asks before deleting (`--dry-run` only shows). |

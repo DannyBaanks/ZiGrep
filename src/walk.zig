@@ -59,7 +59,7 @@ pub fn walk(
 ) Error!void {
     for (roots) |root| {
         const ign = if (filter_engine) |fe| fe.rootNode(root) else null;
-        try walkOne(io, gpa, root, null, out, open_policies, 0, filter_engine, ign, nav_plan, max_depth, max_filesize);
+        try walkOne(io, gpa, root, root, null, out, open_policies, 0, filter_engine, ign, nav_plan, max_depth, max_filesize);
     }
 }
 
@@ -82,6 +82,7 @@ fn appendFile(
 fn walkOne(
     io: std.Io,
     gpa: Allocator,
+    root: []const u8,
     dir: [:0]const u8,
     queued_policy: ?vfs.OpenPolicy,
     out: *std.ArrayList([:0]const u8),
@@ -138,13 +139,13 @@ fn walkOne(
         if (kind == .directory) {
             if (!recurse_subdirs) continue;
             if (filter_engine) |fe| {
-                if (fe.isDirExcludedAt(ign, dir, entry.name)) continue;
+                if (fe.isDirExcludedFrom(ign, dir, entry.name, &.{root})) continue;
             }
         } else if (kind == .file) {
             present.note(entry.name);
             if (!scan_files) continue;
             if (filter_engine) |fe| {
-                if (fe.isFileExcludedAt(ign, dir, entry.name)) continue;
+                if (fe.isFileExcludedFrom(ign, dir, entry.name, &.{root})) continue;
             }
             if (max_filesize > 0 and child_meta.size > max_filesize) continue;
         } else {
@@ -179,7 +180,7 @@ fn walkOne(
                 continue;
             }
             defer gpa.free(item.path);
-            try walkOne(io, gpa, item.path, item.policy, out, open_policies, depth + 1, filter_engine, ign, nav_plan, max_depth, max_filesize);
+            try walkOne(io, gpa, root, item.path, item.policy, out, open_policies, depth + 1, filter_engine, ign, nav_plan, max_depth, max_filesize);
         } else {
             try appendFile(gpa, out, open_policies, item.path, item.policy);
         }
