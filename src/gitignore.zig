@@ -314,6 +314,25 @@ test "parse: trailing space escape depends on an odd backslash run" {
     try testing.expect(testGlob(&tab_name, rules[2].glob));
 }
 
+test "decide: escaped literals and glob metacharacters match Git names" {
+    var store: Store = .{ .gpa = testing.allocator };
+    defer store.deinit();
+    const root = store.push(null, ".", "", try parse(
+        testing.allocator,
+        "\\#hash\n\\!bang\nliteral\\*\nquestion\\?\ntrimmed   \nescaped-space\\ \n",
+    )).?;
+
+    try testing.expectEqual(@as(?bool, true), decide(root, ".", "#hash", false, testGlob));
+    try testing.expectEqual(@as(?bool, true), decide(root, ".", "!bang", false, testGlob));
+    try testing.expectEqual(@as(?bool, true), decide(root, ".", "literal*", false, testGlob));
+    try testing.expectEqual(@as(?bool, null), decide(root, ".", "literalX", false, testGlob));
+    try testing.expectEqual(@as(?bool, true), decide(root, ".", "question?", false, testGlob));
+    try testing.expectEqual(@as(?bool, null), decide(root, ".", "question1", false, testGlob));
+    try testing.expectEqual(@as(?bool, true), decide(root, ".", "trimmed", false, testGlob));
+    try testing.expectEqual(@as(?bool, true), decide(root, ".", "escaped-space ", false, testGlob));
+    try testing.expectEqual(@as(?bool, null), decide(root, ".", "escaped-space", false, testGlob));
+}
+
 test "decide: git semantics over a chain" {
     var store: Store = .{ .gpa = testing.allocator };
     defer store.deinit();

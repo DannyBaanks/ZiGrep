@@ -1263,6 +1263,34 @@ fn naiveLiteralSpan(hay: []const u8, lits: []const []const u8, word: bool) ?Matc
     return null;
 }
 
+fn naiveFoldedLiteralSpan(hay: []const u8, lits: []const []const u8, from: usize, word: bool) ?Match {
+    var start = from;
+    while (start <= hay.len) : (start += 1) {
+        var longest: ?Match = null;
+        for (lits) |lit| {
+            var hpos = start;
+            var ppos: usize = 0;
+            var equal = true;
+            while (ppos < lit.len) {
+                if (hpos == hay.len or casefold.fold(casefold.read(lit, &ppos)) != casefold.fold(casefold.read(hay, &hpos))) {
+                    equal = false;
+                    break;
+                }
+            }
+            if (!equal) continue;
+            if (word) {
+                const left_ok = start == 0 or !std.ascii.isAlphanumeric(hay[start - 1]) and hay[start - 1] != '_';
+                const right_ok = hpos == hay.len or !std.ascii.isAlphanumeric(hay[hpos]) and hay[hpos] != '_';
+                if (!left_ok or !right_ok) continue;
+            }
+            const candidate = Match{ .start = start, .end = hpos };
+            if (longest == null or candidate.end > longest.?.end) longest = candidate;
+        }
+        if (longest) |m| return m;
+    }
+    return null;
+}
+
 test "fixed -o/-w spans: differential leftmost-longest at SIMD edges and EOF" {
     const pa = std.heap.page_allocator;
     const lits = [_][]const u8{ "ab", "ababa", "abab", "bab" };
@@ -1282,6 +1310,40 @@ test "fixed -o/-w spans: differential leftmost-longest at SIMD edges and EOF" {
             const got = s.matchSpan(hay, 0);
             try std.testing.expectEqual(Match{ .start = pos, .end = pos + 4 }, want.?);
             try std.testing.expectEqual(want, got);
+        }
+    }
+}
+
+test "fixed multi-pattern -i spans: Unicode widths, overlap, and byte -w edges" {
+    const pa = std.heap.page_allocator;
+    const Cases = struct {
+        patterns: []const []const u8,
+        hay: []const u8,
+        word: bool,
+    };
+    const cases = [_]Cases{
+        // `kk` is the longest match at both leftmost starts; Kelvin sign has
+        // three UTF-8 bytes while ASCII K has one.
+        .{ .patterns = &.{ "k", "kk" }, .hay = "KK!kK", .word = false },
+        // The pattern-side spelling is wider than its ASCII equivalents.
+        .{ .patterns = &.{ "K", "ſ", "s" }, .hay = "k!S!K!ſ", .word = false },
+        // Native -w boundaries are intentionally byte-based. The continuation
+        // bytes beside these folded letters therefore delimit a word.
+        .{ .patterns = &.{ "k", "s" }, .hay = "xK! !KK! !kKs! !aK! !Ka!", .word = true },
+    };
+
+    for (cases) |c| {
+        const s = try build(pa, c.patterns, .{ .fixed = true, .icase = true, .word = c.word });
+        var matches = try s.spanIterator(std.testing.allocator, c.hay, 0);
+        defer matches.deinit();
+        var from: usize = 0;
+        while (true) {
+            const want = naiveFoldedLiteralSpan(c.hay, c.patterns, from, c.word);
+            const got = matches.next();
+            try std.testing.expectEqual(want, got);
+            if (want) |m| {
+                from = m.end;
+            } else break;
         }
     }
 }

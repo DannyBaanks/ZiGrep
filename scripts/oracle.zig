@@ -10,6 +10,7 @@
 //!   - Per-file line count (-c)
 //!   - File listing (-l)
 //!   - Quiet early-exit (-q) with exit 0 and exit 1
+//!   - Name and path globs (-g, --glob) and ordered include/exclude rules
 //!   - Kamikaze concurrent swarm (-k) order-independent line equivalence
 //!
 //! Usage:
@@ -281,6 +282,32 @@ const cases = [_]TestCase{
         .zigrep_args = &.{ "-n", "--exclude-from=scripts/fixtures/exclude.txt", "-F", "Searcher", "src" },
         .grep_args = &.{ "-rnIF", "--exclude-from=scripts/fixtures/exclude.txt", "Searcher", "src" },
         .rg_args = &.{ "-n", "-F", "--ignore-file=scripts/fixtures/exclude.txt", "Searcher", "src" },
+        .expected_exit = 0,
+    },
+    .{
+        .name = "short -g name glob '*.zig'",
+        .zigrep_args = &.{ "-l", "-g", "*.zig", "-F", "pub const FilterEngine = struct", "src" },
+        .grep_args = &.{ "-rlIF", "--include=*.zig", "pub const FilterEngine = struct", "src" },
+        .rg_args = &.{ "-l", "--glob=*.zig", "-F", "pub const FilterEngine = struct", "src" },
+        .expected_exit = 0,
+    },
+    .{
+        .name = "long --glob path pattern src/**/*.zig",
+        .zigrep_args = &.{ "-q", "--glob", "src/**/*.zig", "-F", "pub const FilterEngine = struct", "." },
+        .rg_args = &.{ "-q", "--glob=src/**/*.zig", "-F", "pub const FilterEngine = struct", "." },
+        .expected_exit = 0,
+        .check_output = false,
+    },
+    .{
+        .name = "include name then exclude path: last rule excludes",
+        .zigrep_args = &.{ "--include=*.zig", "--exclude=**/filter.zig", "-F", "pub const FilterEngine = struct", "src" },
+        .rg_args = &.{ "--glob=*.zig", "--glob=!**/filter.zig", "-F", "pub const FilterEngine = struct", "src" },
+        .expected_exit = 1,
+    },
+    .{
+        .name = "exclude path then include name: last rule includes",
+        .zigrep_args = &.{ "--exclude=**/filter.zig", "--include=*.zig", "-F", "pub const FilterEngine = struct", "src" },
+        .rg_args = &.{ "--glob=!**/filter.zig", "--glob=*.zig", "-F", "pub const FilterEngine = struct", "src" },
         .expected_exit = 0,
     },
 };

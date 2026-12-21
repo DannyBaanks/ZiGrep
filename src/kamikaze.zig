@@ -1273,6 +1273,81 @@ test "WorkPool lifecycle and termination" {
     try std.testing.expect(pool.isDone());
 }
 
+test "micro and swarm agree on glob pruning and nested ignore rules" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDir(io, "nested", .default_dir);
+    try tmp.dir.createDir(io, "nested/deep", .default_dir);
+    try tmp.dir.createDir(io, "glob-skip", .default_dir);
+    try tmp.dir.createDir(io, "parent-ignored", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "root-ignored.txt\nparent-ignored/\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "nested/.gitignore", .data = "nested-ignored.txt\ndeep/\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bulk-a.txt", .data = "a\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bulk-b.txt", .data = "bb\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bulk-c.txt", .data = "ccc\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "keep.txt", .data = "dddd\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "nested/keep.txt", .data = "eeeee\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root-ignored.txt", .data = "ignored root\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "nested/nested-ignored.txt", .data = "ignored nested\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "nested/deep/hidden.txt", .data = "ignored deep\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "glob-skip/hidden.txt", .data = "ignored glob\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "parent-ignored/hidden.txt", .data = "ignored parent\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "external.txt", .data = "excluded pattern\n" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try std.fmt.bufPrintZ(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    const roots = [_][:0]const u8{root};
+    const searcher = Searcher.init("never-present", .auto);
+
+    const Run = struct {
+        fn once(force_swarm: bool, threads: usize, rs: []const [:0]const u8, s: *const Searcher) !void {
+            var fe = FilterEngine.init(gpa);
+            defer fe.deinit();
+            fe.use_defaults = false;
+            fe.roots = rs;
+            try fe.addGlob("*.txt");
+            try fe.addGlob("!glob-skip/");
+            try fe.addExcludedPattern("external.txt");
+
+            var stats: KamikazeStats = .{};
+            var diag: RunDiag = .{ .no_messages = true };
+            const matched = try runKamikazePipeline(
+                std.testing.io,
+                gpa,
+                s,
+                rs,
+                &fe,
+                .{},
+                .lines,
+                false,
+                true,
+                .{},
+                threads,
+                &stats,
+                false,
+                force_swarm,
+                2 * 1024 * 1024,
+                .sync,
+                null,
+                0,
+                0,
+                &diag,
+            );
+            try std.testing.expect(!matched);
+            try std.testing.expect(!diag.failed());
+            try std.testing.expectEqual(@as(usize, 5), stats.files_scanned);
+            try std.testing.expectEqual(@as(usize, 20), stats.bytes_scanned);
+            try std.testing.expectEqual(!force_swarm, stats.micro_path);
+        }
+    };
+
+    try Run.once(false, 1, &roots, &searcher);
+    for ([_]usize{ 1, 2, 4 }) |threads| try Run.once(true, threads, &roots, &searcher);
+}
+
 test "an unreadable file or directory is an error (exit 2), never a silent no-match" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     // root reads everything: the permission bits cannot fail an open there.

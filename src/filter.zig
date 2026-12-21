@@ -86,6 +86,12 @@ const max_glob_len = 1024;
 /// Caps the brace expansion (a pathological `{a,b}{a,b}...` cannot explode).
 const max_brace_alternatives = 256;
 
+fn classEnd(pat: []const u8, start: usize) ?usize {
+    if (start >= pat.len or pat[start] != '[') return null;
+    const class = classMatch(pat[start..], 0) orelse return null;
+    return start + class.len;
+}
+
 /// Expands the FIRST top-level `{...}` of `rest` into its alternatives, each
 /// appended to `prefix_buf[0..plen]`, and recurses on the remainder.
 fn braceMatch(text: []const u8, rest: []const u8, prefix_buf: *[max_glob_len]u8, plen: usize, budget: *usize) bool {
@@ -98,12 +104,8 @@ fn braceMatch(text: []const u8, rest: []const u8, prefix_buf: *[max_glob_len]u8,
             continue;
         }
         if (rest[i] == '[') {
-            // A class may contain '{' or ',' literally: skip it whole.
-            var j = i + 1;
-            if (j < rest.len and (rest[j] == '!' or rest[j] == '^')) j += 1;
-            if (j < rest.len and rest[j] == ']') j += 1;
-            while (j < rest.len and rest[j] != ']') j += 1;
-            if (j < rest.len) i = j;
+            // A class may contain brace syntax literally: skip it whole.
+            if (classEnd(rest, i)) |end| i = end - 1;
             continue;
         }
         if (rest[i] == '{') {
@@ -126,6 +128,10 @@ fn braceMatch(text: []const u8, rest: []const u8, prefix_buf: *[max_glob_len]u8,
         const c = rest[k];
         if (c == '\\') {
             k += 1;
+            continue;
+        }
+        if (c == '[') {
+            if (classEnd(rest, k)) |end| k = end - 1;
             continue;
         }
         if (c == '{') depth += 1;
@@ -158,6 +164,10 @@ fn braceMatch(text: []const u8, rest: []const u8, prefix_buf: *[max_glob_len]u8,
             const c = body[m];
             if (c == '\\') {
                 m += 1;
+                continue;
+            }
+            if (c == '[') {
+                if (classEnd(body, m)) |end| m = end - 1;
                 continue;
             }
             if (c == '{') depth += 1;
@@ -1099,6 +1109,12 @@ test "globMatch: rg-style globs (braces, **, classes, escapes)" {
     try T.expect(globMatch("x.zig", "*.{zig,py}"));
     try T.expect(globMatch("lib.d.ts", "*.{d.ts,{js,mjs}}"));
     try T.expect(globMatch("a.mjs", "*.{d.ts,{js,mjs}}"));
+    try T.expect(globMatch("comma.a", "*.{[a,b],txt}"));
+    try T.expect(globMatch("comma.b", "*.{[a,b],txt}"));
+    try T.expect(globMatch("comma.txt", "*.{[a,b],txt}"));
+    try T.expect(!globMatch("comma.c", "*.{[a,b],txt}"));
+    try T.expect(globMatch("}", "{[}],x}"));
+    try T.expect(globMatch("x", "{[}],x}"));
     // * does not cross '/', ** does
     try T.expect(!globMatch("src/a.ts", "*.ts"));
     try T.expect(globMatch("src/a.ts", "**/*.ts"));
