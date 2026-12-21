@@ -4435,6 +4435,106 @@ test "include and exclude preserve argv order for names and paths" {
     try std.testing.expect(engine.isFileExcludedIn("repo/nested", "keep.zig"));
 }
 
+test "parseArgs: glob values, quoting, end of options, and limits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var opts: Options = .{};
+    const args = [_][:0]const u8{
+        "zgrep", "HIT", "-g'*.zig'", "--glob=\"src/**/*.zig\"",
+        "--include", "'keep file.zig'", "--include=\"another file.zig\"",
+        "--exclude='skip file.zig'", "--exclude", "\"nested/**\"",
+        "--exclude-from=one.txt", "--exclude-from", "two rules.txt",
+        "--", "--include=after-end.zig", "repo",
+    };
+    const parsed = try parseArgs(alloc, &args, &opts);
+    try std.testing.expectEqualStrings("HIT", parsed.pattern);
+    try std.testing.expectEqual(@as(usize, 2), parsed.operands.len);
+    try std.testing.expectEqualStrings("--include=after-end.zig", parsed.operands[0]);
+    try std.testing.expectEqualStrings("repo", parsed.operands[1]);
+    try std.testing.expectEqual(@as(usize, 8), opts.glob_count);
+    try std.testing.expectEqualStrings("*.zig", opts.globs[0].glob);
+    try std.testing.expectEqualStrings("src/**/*.zig", opts.globs[1].glob);
+    try std.testing.expectEqualStrings("keep file.zig", opts.globs[2].include);
+    try std.testing.expectEqualStrings("another file.zig", opts.globs[3].include);
+    try std.testing.expectEqualStrings("skip file.zig", opts.globs[4].exclude);
+    try std.testing.expectEqualStrings("nested/**", opts.globs[5].exclude);
+    try std.testing.expectEqualStrings("one.txt", opts.globs[6].exclude_from);
+    try std.testing.expectEqualStrings("two rules.txt", opts.globs[7].exclude_from);
+
+    var many_args: std.ArrayList([:0]const u8) = .empty;
+    try many_args.append(alloc, "zgrep");
+    try many_args.append(alloc, "HIT");
+    for (0..136) |_| try many_args.append(alloc, "--include=*.zig");
+    var max_opts: Options = .{};
+    _ = try parseArgs(alloc, many_args.items, &max_opts);
+    try std.testing.expectEqual(@as(usize, 136), max_opts.glob_count);
+    try many_args.append(alloc, "--include=*.md");
+    var too_many_opts: Options = .{};
+    try std.testing.expectError(error.Usage, parseArgs(alloc, many_args.items, &too_many_opts));
+
+    var exclude_files: std.ArrayList([:0]const u8) = .empty;
+    try exclude_files.append(alloc, "zgrep");
+    try exclude_files.append(alloc, "HIT");
+    for (0..8) |_| try exclude_files.append(alloc, "--exclude-from=rules.txt");
+    var max_exclude_files: Options = .{};
+    _ = try parseArgs(alloc, exclude_files.items, &max_exclude_files);
+    try std.testing.expectEqual(@as(usize, 8), max_exclude_files.exclude_from_count);
+    try exclude_files.append(alloc, "--exclude-from=extra.txt");
+    var too_many_exclude_files: Options = .{};
+    try std.testing.expectError(error.Usage, parseArgs(alloc, exclude_files.items, &too_many_exclude_files));
+}
+
+test "applyGlobs: CRLF --exclude-from matches equivalent CLI excludes" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "rules file.txt",
+        .data = "skip.zig\r\nnested/**\r\n",
+    });
+    const relative_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/rules file.txt", .{tmp.sub_path[0..]});
+    const rules_path = try alloc.dupeZ(u8, relative_path);
+
+    var file_opts: Options = .{};
+    const file_args = [_][:0]const u8{ "zgrep", "HIT", "--exclude-from", rules_path, "repo" };
+    const file_parsed = try parseArgs(alloc, &file_args, &file_opts);
+    try std.testing.expectEqualStrings("HIT", file_parsed.pattern);
+    try std.testing.expectEqual(@as(usize, 1), file_parsed.operands.len);
+    var file_engine = filter.FilterEngine.init(std.testing.allocator);
+    defer file_engine.deinit();
+    file_engine.roots = &.{"repo"};
+    try applyGlobs(io, alloc, &file_engine, &file_opts);
+
+    var cli_opts: Options = .{};
+    const cli_args = [_][:0]const u8{
+        "zgrep", "HIT", "--exclude=skip.zig", "--exclude", "nested/**", "repo",
+    };
+    _ = try parseArgs(alloc, &cli_args, &cli_opts);
+    var cli_engine = filter.FilterEngine.init(std.testing.allocator);
+    defer cli_engine.deinit();
+    cli_engine.roots = &.{"repo"};
+    try applyGlobs(io, alloc, &cli_engine, &cli_opts);
+
+    const paths = [_][2][]const u8{
+        .{"repo", "skip.zig"},
+        .{"repo", "keep.zig"},
+        .{"repo/nested", "child.zig"},
+        .{"repo/nestedish", "child.zig"},
+    };
+    const expected = [_]bool{ true, false, true, false };
+    for (paths, expected) |path, excluded| {
+        try std.testing.expectEqual(excluded, file_engine.isFileExcludedIn(path[0], path[1]));
+        try std.testing.expectEqual(
+            excluded,
+            cli_engine.isFileExcludedIn(path[0], path[1]),
+        );
+    }
+}
+
 test "headingOn follows show_path, not the operand count" {
     // `--heading` turns the per-line path prefix into a header line. It only
     // makes sense where a prefix WOULD be printed, so it is `heading and
