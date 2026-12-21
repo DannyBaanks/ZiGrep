@@ -1314,6 +1314,45 @@ fn binaryFile(
     return ts;
 }
 
+/// Count matching records without recovering their starts one by one. The
+/// start is only needed if a late NUL cuts a matching record, so find it on
+/// that binary-rule edge instead of walking backwards after every match.
+fn scanBufferCount(data: []const u8, searcher: *const Searcher, config: ScanConfig) BufferResult {
+    var res: BufferResult = .{};
+    const sep = recordSep(config);
+    const fused = config.late_nul_from != null and searcher.supportsFindOrNul();
+    res.nul_handled = fused;
+
+    var pos: usize = 0;
+    while (pos < data.len) {
+        const m = if (fused) blk: {
+            const h = searcher.findOrNul(data, pos) orelse break;
+            if (h.nul) {
+                res.nul_cut = if (std.mem.findScalarLast(u8, data[0..h.pos], sep)) |last| last + 1 else 0;
+                break;
+            }
+            break :blk h.pos;
+        } else searcher.find(data, pos) orelse break;
+
+        const raw_end = if (fused) blk: {
+            const e = search.lineEndOrNul(data, m);
+            if (e < data.len and data[e] == 0) {
+                res.nul_cut = if (std.mem.findScalarLast(u8, data[0..e], sep)) |last| last + 1 else 0;
+                break;
+            }
+            break :blk e;
+        } else std.mem.findScalarPos(u8, data, m, sep) orelse data.len;
+
+        res.matched = true;
+        res.lines += 1;
+        if (config.max_count) |mc| if (res.lines >= mc) break;
+
+        if (raw_end >= data.len) break;
+        pos = raw_end + 1;
+    }
+    return res;
+}
+
 pub fn scanBuffer(
     gpa: Allocator,
     data: []const u8,
@@ -1368,6 +1407,8 @@ pub fn scanBuffer(
         }
         return res;
     }
+
+    if (mode == .count) return scanBufferCount(data, searcher, config);
 
     var line_start: usize = 0;
     var line_no: usize = 1 + config.line_base;
@@ -3102,6 +3143,7 @@ test "searchBytes: the binary rule (NUL in the probe window, NUL later, -a, -z)"
         defer out.deinit(gpa);
         const ts = try runBytes(late, "needle", .count, false, .{}, &out);
         try std.testing.expectEqual(@as(usize, 1), ts.br.lines);
+        try std.testing.expectEqual(cut, ts.searched);
     }
     // -l: a match before the NUL lists the file; a match only after it does not.
     {
