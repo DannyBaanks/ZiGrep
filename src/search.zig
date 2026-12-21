@@ -225,6 +225,8 @@ pub const SpanIterator = struct {
 };
 
 pub const Searcher = struct {
+    const triple_anchor_min_len: usize = 16;
+
     needle: []const u8,
     algo: Algo,
     /// `.literal` (default, the original fast path) or `.regex` (lazy DFA).
@@ -265,8 +267,13 @@ pub const Searcher = struct {
     rare2_offset: u32 = 0,
     rare2_byte: u8 = 0,
     has_pair: bool = false,
+    /// Third rarest byte, used to shrink dense candidate masks before full
+    /// verification. Only meaningful when `has_triple` (needles of 16+ bytes).
+    rare3_offset: u32 = 0,
+    rare3_byte: u8 = 0,
+    has_triple: bool = false,
 
-    /// Builds the BMH skip table and identifies the rarest byte for SIMD scanning.
+    /// Builds the BMH skip table and identifies rare bytes for SIMD scanning.
     /// Must be called exactly once per pattern.
     pub fn init(needle: []const u8, algo: Algo) Searcher {
         var self: Searcher = .{ .needle = needle, .algo = algo };
@@ -311,15 +318,31 @@ pub const Searcher = struct {
             self.has_pair = true;
         }
 
+        if (needle.len >= triple_anchor_min_len) {
+            var third_idx: u32 = 0;
+            var third_rank: u8 = 255;
+            for (needle, 0..) |b, idx| {
+                if (idx == rarest_idx or idx == self.rare2_offset) continue;
+                const r = byte_rank[b];
+                if (r < third_rank) {
+                    third_rank = r;
+                    third_idx = @intCast(idx);
+                }
+            }
+            self.rare3_offset = third_idx;
+            self.rare3_byte = needle[third_idx];
+            self.has_triple = true;
+        }
+
         return self;
     }
 
-    /// Buffers at least this large get their packed pair re-chosen from the
+    /// Buffers at least this large get their SIMD anchors re-chosen from the
     /// buffer's own byte histogram (`retunedFor`).
     pub const retune_min_bytes: usize = 1 << 20;
     const retune_sample: usize = 16 * 1024;
 
-    /// A copy of a literal searcher whose packed pair is chosen by how often
+    /// A copy of a literal searcher whose anchors are chosen by how often
     /// each needle byte REALLY occurs in `data` (4 samples of 16 KiB spread
     /// over it), instead of by the static `byte_rank` table (which stays the
     /// tie-break). null when nothing would change or it does not apply.
@@ -370,14 +393,32 @@ pub const Searcher = struct {
             if (idx == o1) continue;
             if (score(&count, b) < score(&count, nd[o2])) o2 = @intCast(idx);
         }
-        const same = (o1 == self.rarest_offset and o2 == self.rare2_offset) or
+        var o3: u32 = 0;
+        if (self.has_triple) {
+            var score3: u64 = std.math.maxInt(u64);
+            for (nd, 0..) |b, idx| {
+                const at: u32 = @intCast(idx);
+                if (at == o1 or at == o2) continue;
+                const candidate_score = score(&count, b);
+                if (candidate_score < score3) {
+                    score3 = candidate_score;
+                    o3 = at;
+                }
+            }
+        }
+        const same_pair = (o1 == self.rarest_offset and o2 == self.rare2_offset) or
             (o1 == self.rare2_offset and o2 == self.rarest_offset);
+        const same = same_pair and (!self.has_triple or o3 == self.rare3_offset);
         if (same) return null;
         var t = self.*;
         t.rarest_offset = o1;
         t.rarest_byte = nd[o1];
         t.rare2_offset = o2;
         t.rare2_byte = nd[o2];
+        if (self.has_triple) {
+            t.rare3_offset = o3;
+            t.rare3_byte = nd[o3];
+        }
         return t;
     }
 
@@ -571,6 +612,10 @@ pub const Searcher = struct {
             var mask: u32 = @bitCast(m1 & m2);
             while (mask != 0) : (mask &= mask - 1) {
                 const cand = i + @ctz(mask);
+                if (self.has_triple) {
+                    const c3 = hay[cand + self.rare3_offset];
+                    if ((if (isCaseFoldable(self.rare3_byte)) (c3 | 0x20) else c3) != self.rare3_byte) continue;
+                }
                 if (self.verifyCi(hay, cand)) return cand;
             }
         }
@@ -664,9 +709,10 @@ pub const Searcher = struct {
         const w1: V = @splat(self.rarest_byte);
         const w2: V = @splat(self.rare2_byte);
         var i = start;
-        // Both loads read hay[i + o .. i + o + 32) with o <= n - 1, and every
+        // All loads read hay[i + o .. i + o + 32) with o <= n - 1, and every
         // candidate i + bit (bit < 32) is verified over n bytes: one bound,
-        // i + n + 31 <= hay.len, covers both. Bits are visited low to high and
+        // i + n + 31 <= hay.len, covers all anchor loads and every candidate.
+        // Bits are visited low to high and
         // blocks left to right, so the first verified candidate is leftmost.
         while (i + n + 31 <= hay.len) : (i += 32) {
             const v1: V = hay[i + o1 ..][0..32].*;
@@ -674,6 +720,7 @@ pub const Searcher = struct {
             var mask: u32 = @bitCast((v1 == w1) & (v2 == w2));
             while (mask != 0) : (mask &= mask - 1) {
                 const cand = i + @ctz(mask);
+                if (self.has_triple and hay[cand + self.rare3_offset] != self.rare3_byte) continue;
                 if (std.mem.eql(u8, hay[cand .. cand + n], nd)) return cand;
             }
         }
@@ -795,6 +842,10 @@ pub const Searcher = struct {
             var mask: u32 = @bitCast(m1 & m2);
             while (mask != 0) : (mask &= mask - 1) {
                 const cand = i + @ctz(mask);
+                if (self.has_triple) {
+                    const c3 = hay[cand + self.rare3_offset];
+                    if ((if (isCaseFoldable(self.rare3_byte)) (c3 | 0x20) else c3) != self.rare3_byte) continue;
+                }
                 if (self.verifyCi(hay, cand)) return .{ .pos = cand, .nul = false };
             }
         }
@@ -835,6 +886,7 @@ pub const Searcher = struct {
             if (zmask != 0) return self.beforeNul(hay, i, i + o1 + @ctz(zmask));
             while (mask != 0) : (mask &= mask - 1) {
                 const cand = i + @ctz(mask);
+                if (self.has_triple and hay[cand + self.rare3_offset] != self.rare3_byte) continue;
                 if (std.mem.eql(u8, hay[cand .. cand + n], nd)) return .{ .pos = cand, .nul = false };
             }
         }
@@ -1179,6 +1231,18 @@ fn naiveFind(hay: []const u8, needle: []const u8, start: usize) ?usize {
     return null;
 }
 
+fn naiveAsciiCiFind(hay: []const u8, needle: []const u8, start: usize) ?usize {
+    if (needle.len == 0) return if (start <= hay.len) start else null;
+    if (start > hay.len or hay.len - start < needle.len) return null;
+    var i = start;
+    while (i + needle.len <= hay.len) : (i += 1) {
+        for (needle, hay[i .. i + needle.len]) |a, b| {
+            if (a != std.ascii.toLower(b)) break;
+        } else return i;
+    }
+    return null;
+}
+
 test "skip table: pattern length and per-byte shift" {
     // Horspool: every byte except the last gets n-1-i; the last byte keeps
     // the default n (a zero shift would spin forever).
@@ -1374,6 +1438,62 @@ test "find: packed pair against naive, long haystacks and block edges" {
             if (want != got) {
                 std.debug.print("\nMISMATCH len={d} needle={s} start={d} want={?d} got={?d}\n", .{ hay_len, needle, start, want, got });
                 return error.TestExpectedEqual;
+            }
+        }
+    }
+}
+
+test "find: triple anchor agrees with scalar across lengths and alignments" {
+    const needle = "abcdefghijklmnopzqx";
+    const s = Searcher.init(needle, .memchr);
+    try std.testing.expect(s.has_triple);
+    try std.testing.expectEqual(@as(u8, 'x'), s.rare3_byte);
+    const lengths = [_]usize{ 0, 1, 15, 16, 31, 32, 33, 63, 64, 65 };
+    const almost = "abcdefghijklmnopzqY";
+    var storage: [32 + 65]u8 = undefined;
+    var upper: [needle.len]u8 = undefined;
+    for (needle, 0..) |b, i| upper[i] = std.ascii.toUpper(b);
+    for (lengths) |len| {
+        for (0..32) |misalignment| {
+            const hay = storage[misalignment..][0..len];
+            for (hay, 0..) |*b, i| b.* = almost[i % almost.len];
+            if (len >= needle.len) @memcpy(hay[len - needle.len ..][0..needle.len], needle);
+
+            var start: usize = 0;
+            while (start <= hay.len) : (start += 1) {
+                try std.testing.expectEqual(naiveFind(hay, needle, start), s.find(hay, start));
+            }
+
+            if (len > 0) {
+                const z = len / 2;
+                hay[z] = 0;
+                const limit = std.mem.findScalarPos(u8, hay, 0, 0).?;
+                const match = naiveFind(hay[0..limit], needle, 0);
+                const want: ?Searcher.Hit = if (match) |m|
+                    .{ .pos = m, .nul = false }
+                else
+                    .{ .pos = limit, .nul = true };
+                try std.testing.expectEqual(want, s.findOrNul(hay, 0));
+            }
+
+            var ci = s;
+            ci.icase = true;
+            for (hay, 0..) |*b, i| b.* = almost[i % almost.len];
+            if (len >= needle.len) @memcpy(hay[len - needle.len ..][0..needle.len], &upper);
+            start = 0;
+            while (start <= hay.len) : (start += 1) {
+                try std.testing.expectEqual(naiveAsciiCiFind(hay, needle, start), ci.find(hay, start));
+            }
+            if (len > 0) {
+                const z = len / 2;
+                hay[z] = 0;
+                const limit = std.mem.findScalarPos(u8, hay, 0, 0).?;
+                const match = naiveAsciiCiFind(hay[0..limit], needle, 0);
+                const want: ?Searcher.Hit = if (match) |m|
+                    .{ .pos = m, .nul = false }
+                else
+                    .{ .pos = limit, .nul = true };
+                try std.testing.expectEqual(want, ci.findOrNul(hay, 0));
             }
         }
     }
@@ -1684,6 +1804,37 @@ test "retunedFor: the anchor pair follows the buffer's real byte frequencies" {
         try std.testing.expectEqual(@as(?usize, null), pr[1].find(buf, p2));
         try std.testing.expectEqual(hits.len, hits_found);
     }
+}
+
+test "retunedFor: long literals retain a distinct third verification anchor" {
+    const pa = std.heap.page_allocator;
+    const needle = "abcdefghijklmnopzqx";
+    const almost = "abcdefghijklmnopzqY\n";
+    const buf = try pa.alloc(u8, Searcher.retune_min_bytes);
+    defer pa.free(buf);
+    var i: usize = 0;
+    while (i + almost.len <= buf.len) : (i += almost.len) @memcpy(buf[i..][0..almost.len], almost);
+    @memset(buf[i..], '\n');
+    const hits = [_]usize{ 101, 100_003, 500_007, 900_011 };
+    for (hits) |h| @memcpy(buf[h..][0..needle.len], needle);
+
+    const s = Searcher.init(needle, .memchr);
+    try std.testing.expect(s.has_triple);
+    const tuned = s.retunedFor(buf).?;
+    try std.testing.expect(tuned.has_triple);
+    try std.testing.expect(tuned.rarest_offset != tuned.rare2_offset);
+    try std.testing.expect(tuned.rarest_offset != tuned.rare3_offset);
+    try std.testing.expect(tuned.rare2_offset != tuned.rare3_offset);
+
+    var pos: usize = 0;
+    var found: usize = 0;
+    while (s.find(buf, pos)) |m| {
+        try std.testing.expectEqual(@as(?usize, m), tuned.find(buf, pos));
+        found += 1;
+        pos = m + 1;
+    }
+    try std.testing.expectEqual(@as(?usize, null), tuned.find(buf, pos));
+    try std.testing.expectEqual(hits.len, found);
 }
 
 test "findOrNul: the first occurrence or the first NUL, against a naive scan" {

@@ -1220,6 +1220,10 @@ test "WorkPool lifecycle and termination" {
     const r = pool.popDir();
     try std.testing.expect(r != null);
     try std.testing.expectEqualStrings("root_dir", r.?.path);
+    // The root is claimed but still in flight, so empty queues are not drained.
+    try std.testing.expect(pool.popBatch() == null);
+    try std.testing.expect(pool.popDir() == null);
+    try std.testing.expect(!pool.isDone());
 
     const sub1 = try gpa.dupeZ(u8, "root_dir/sub1");
     const sub2 = try gpa.dupeZ(u8, "root_dir/sub2");

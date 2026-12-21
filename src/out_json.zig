@@ -377,9 +377,9 @@ fn appendInt(out: *std.ArrayList(u8), gpa: Allocator, value: usize) Allocator.Er
 }
 
 fn appendByteEscape(out: *std.ArrayList(u8), gpa: Allocator, byte: u8) Allocator.Error!void {
-    var buf: [6]u8 = undefined;
-    const escape = std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{byte}) catch unreachable;
-    try out.appendSlice(gpa, escape);
+    const hex = "0123456789abcdef";
+    const escape = [_]u8{ '\\', 'u', '0', '0', hex[byte >> 4], hex[byte & 0x0f] };
+    try out.appendSlice(gpa, &escape);
 }
 
 fn validUtf8SequenceLen(s: []const u8) usize {
@@ -402,6 +402,18 @@ pub fn appendJsonString(out: *std.ArrayList(u8), gpa: Allocator, s: []const u8) 
     var i: usize = 0;
     while (i < s.len) {
         const c = s[i];
+        // Emit ordinary ASCII as one slice. JSON punctuation, controls and
+        // non-ASCII bytes still take the byte-accurate path below.
+        if (c >= 0x20 and c < 0x80 and c != '"' and c != '\\') {
+            const start = i;
+            i += 1;
+            while (i < s.len) : (i += 1) {
+                const next = s[i];
+                if (next < 0x20 or next >= 0x80 or next == '"' or next == '\\') break;
+            }
+            try out.appendSlice(gpa, s[start..i]);
+            continue;
+        }
         if (c >= 0x80) {
             const len = validUtf8SequenceLen(s[i..]);
             if (len == 0) {
@@ -455,6 +467,13 @@ test "appendJsonString: conserva UTF-8 y escapa cada byte malformado" {
     try appendJsonString(&out, std.testing.allocator, "ñ€\xff\x80\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80\xe2\x82");
     try std.testing.expectEqualStrings("\"ñ€\\u00ff\\u0080\\u00c0\\u00af\\u00ed\\u00a0\\u0080\\u00f4\\u0090\\u0080\\u0080\\u00e2\\u0082\"", out.items);
     try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
+}
+
+test "appendJsonString: mezcla tramos comunes, escapes y UTF-8 invalido" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    try appendJsonString(&out, std.testing.allocator, "request=/api status=200 \"quoted\" slash\\ newline\ncontrol\x01 utf8=ñ invalid=\xff\x80 end");
+    try std.testing.expectEqualStrings("\"request=/api status=200 \\\"quoted\\\" slash\\\\ newline\\ncontrol\\u0001 utf8=ñ invalid=\\u00ff\\u0080 end\"", out.items);
 }
 
 test "emisores JSON: paths y contenido malformados quedan en UTF-8 válido" {

@@ -491,16 +491,41 @@ pub fn isPathGlob(pattern: []const u8) bool {
     return std.mem.indexOfScalar(u8, p, '/') != null;
 }
 
-/// An `--include` / `--exclude` glob against a file: path globs against the
-/// relative path (a leading '/' anchors at the root), the rest against the
-/// name. A path glob never matches when the relative path is unknown.
-fn cliGlob(pat: []const u8, name: []const u8, rel: ?[]const u8) bool {
-    if (isPathGlob(pat)) {
-        const r = rel orelse return false;
-        const anchored = if (pat.len > 0 and pat[0] == '/') pat[1..] else pat;
-        return globMatch(r, anchored);
+/// CLI globs are registered once and checked for every visited file. Keep the
+/// path classification and the common literal-suffix form with the rule so
+/// `*.ext` and `**/*.ext` do not reparse a glob for each file.
+const CliGlob = struct {
+    pattern: []const u8,
+    path: bool,
+    suffix: ?[]const u8,
+};
+
+fn compileCliGlob(pattern: []const u8) CliGlob {
+    const path = isPathGlob(pattern);
+    const prefix: []const u8 = if (std.mem.startsWith(u8, pattern, "**/*")) "**/*" else if (!path and std.mem.startsWith(u8, pattern, "*")) "*" else "";
+    var suffix: ?[]const u8 = null;
+    if (prefix.len > 0) {
+        const tail = pattern[prefix.len..];
+        var plain = true;
+        for (tail) |c| {
+            if (c == '*' or c == '?' or c == '[' or c == '\\' or c == '{' or c == '/') {
+                plain = false;
+                break;
+            }
+        }
+        if (plain) suffix = tail;
     }
-    return globMatch(name, pat);
+    return .{ .pattern = pattern, .path = path, .suffix = suffix };
+}
+
+fn matchesCliGlob(rule: CliGlob, name: []const u8, rel: ?[]const u8) bool {
+    const text = if (rule.path) rel orelse return false else name;
+    if (rule.suffix) |suffix| return std.mem.endsWith(u8, text, suffix);
+    if (rule.path) {
+        const anchored = if (rule.pattern.len > 0 and rule.pattern[0] == '/') rule.pattern[1..] else rule.pattern;
+        return globMatch(text, anchored);
+    }
+    return globMatch(name, rule.pattern);
 }
 
 pub const FilterEngine = struct {
@@ -516,8 +541,8 @@ pub const FilterEngine = struct {
     excluded_dirs: std.ArrayList([]const u8),
     excluded_exts: std.ArrayList([]const u8),
     included_exts: std.ArrayList([]const u8),
-    excluded_patterns: std.ArrayList([]const u8),
-    included_patterns: std.ArrayList([]const u8),
+    excluded_patterns: std.ArrayList(CliGlob),
+    included_patterns: std.ArrayList(CliGlob),
     /// Exact file names from the type registry (`Dockerfile`, `Makefile`):
     /// they are not extensions, so `matchesExt` (which needs a '.' before the
     /// extension) never matched them and `-t docker` missed `Dockerfile`.
@@ -557,9 +582,9 @@ pub const FilterEngine = struct {
         self.excluded_exts.deinit(self.gpa);
         for (self.included_exts.items) |item| self.gpa.free(item);
         self.included_exts.deinit(self.gpa);
-        for (self.excluded_patterns.items) |item| self.gpa.free(item);
+        for (self.excluded_patterns.items) |item| self.gpa.free(item.pattern);
         self.excluded_patterns.deinit(self.gpa);
-        for (self.included_patterns.items) |item| self.gpa.free(item);
+        for (self.included_patterns.items) |item| self.gpa.free(item.pattern);
         self.included_patterns.deinit(self.gpa);
         for (self.excluded_names.items) |item| self.gpa.free(item);
         self.excluded_names.deinit(self.gpa);
@@ -620,15 +645,19 @@ pub const FilterEngine = struct {
     }
 
     pub fn addExcludedPattern(self: *FilterEngine, pattern: []const u8) !void {
-        if (isPathGlob(pattern)) self.has_path_patterns = true;
         const dup = try self.gpa.dupe(u8, pattern);
-        try self.excluded_patterns.append(self.gpa, dup);
+        errdefer self.gpa.free(dup);
+        const rule = compileCliGlob(dup);
+        if (rule.path) self.has_path_patterns = true;
+        try self.excluded_patterns.append(self.gpa, rule);
     }
 
     pub fn addIncludedPattern(self: *FilterEngine, pattern: []const u8) !void {
-        if (isPathGlob(pattern)) self.has_path_patterns = true;
         const dup = try self.gpa.dupe(u8, pattern);
-        try self.included_patterns.append(self.gpa, dup);
+        errdefer self.gpa.free(dup);
+        const rule = compileCliGlob(dup);
+        if (rule.path) self.has_path_patterns = true;
+        try self.included_patterns.append(self.gpa, rule);
     }
 
     /// Which ignore files a directory holds. A walker that has already listed
@@ -918,8 +947,8 @@ pub const FilterEngine = struct {
             if (std.mem.eql(u8, file_name, n)) return true;
         }
 
-        for (self.excluded_patterns.items) |pat| {
-            if (cliGlob(pat, file_name, rel)) return true;
+        for (self.excluded_patterns.items) |rule| {
+            if (matchesCliGlob(rule, file_name, rel)) return true;
         }
 
         if (ignoredByRules(node, dir, file_name, false)) return true;
@@ -942,8 +971,8 @@ pub const FilterEngine = struct {
 
         if (self.included_patterns.items.len > 0) {
             var matched = false;
-            for (self.included_patterns.items) |pat| {
-                if (cliGlob(pat, file_name, rel)) {
+            for (self.included_patterns.items) |rule| {
+                if (matchesCliGlob(rule, file_name, rel)) {
                     matched = true;
                     break;
                 }
@@ -1234,6 +1263,52 @@ test "FilterEngine: path globs use the path relative to the search root" {
     try std.testing.expect(ex.isFileExcludedIn("src", "app.min.js"));
     // A root-level file: the relative path is just the name.
     try std.testing.expect(!ex.isFileExcludedIn("src", "main.zig"));
+}
+
+test "FilterEngine: cached suffix globs preserve path, case, brace, and rule precedence" {
+    var plain = FilterEngine.init(std.testing.allocator);
+    defer plain.deinit();
+    plain.use_defaults = false;
+    try std.testing.expect(!plain.has_path_patterns);
+    try std.testing.expect(!plain.isFileExcluded("main.zig"));
+
+    var engine = FilterEngine.init(std.testing.allocator);
+    defer engine.deinit();
+    engine.use_defaults = false;
+    const roots = [_][]const u8{"repo"};
+    engine.roots = &roots;
+
+    // Many rules exercise repeated misses before the common `**/*.ext` suffix
+    // rule.
+    var pattern_buf: [32]u8 = undefined;
+    for (0..40) |i| {
+        const pattern = try std.fmt.bufPrint(&pattern_buf, "src/miss{d}.zig", .{i});
+        try engine.addIncludedPattern(pattern);
+    }
+    try engine.addIncludedPattern("**/*.zig");
+    try engine.addExcludedPattern("**/blocked.zig");
+    try std.testing.expect(engine.has_path_patterns);
+    try std.testing.expect(!engine.isFileExcludedIn("repo/src/deep", "ok.zig"));
+    try std.testing.expect(engine.isFileExcludedIn("repo/src/deep", "UPPER.ZIG"));
+    // Exclusions remain ahead of inclusion rules.
+    try std.testing.expect(engine.isFileExcludedIn("repo/src/deep", "blocked.zig"));
+
+    var braces = FilterEngine.init(std.testing.allocator);
+    defer braces.deinit();
+    braces.use_defaults = false;
+    const brace_roots = [_][]const u8{"repo"};
+    braces.roots = &brace_roots;
+    try braces.addIncludedPattern("src/{core,cli}/**/*.{zig,rs}");
+    try std.testing.expect(!braces.isFileExcludedIn("repo/src/core/lib", "main.rs"));
+    try std.testing.expect(braces.isFileExcludedIn("repo/src/other/lib", "main.rs"));
+
+    var names = FilterEngine.init(std.testing.allocator);
+    defer names.deinit();
+    names.use_defaults = false;
+    try names.addExcludedPattern("*.log");
+    try std.testing.expect(!names.has_path_patterns);
+    try std.testing.expect(names.isFileExcluded("run.log"));
+    try std.testing.expect(!names.isFileExcluded("run.LOG"));
 }
 
 test "FilterEngine: normalized paths and default exclusions with include globs" {
