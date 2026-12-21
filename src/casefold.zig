@@ -21,9 +21,26 @@ fn lookup(ranges: []const data.Range, cp: u21) u21 {
     return cp;
 }
 
+// Every two-byte UTF-8 scalar fits in a 1,920-entry table. Deriving it
+// from the generated ranges keeps a single source of Unicode mappings.
+const two_byte_fold = blk: {
+    @setEvalBranchQuota(100_000);
+    var table: [0x800 - 0x80]u16 = undefined;
+    for (&table, 0x80..) |*value, cp| value.* = @intCast(lookup(&data.fold, @intCast(cp)));
+    break :blk table;
+};
+
 pub fn fold(cp: u21) u21 {
     if (cp < 128) return std.ascii.toLower(@intCast(cp));
+    if (cp < 0x800) return two_byte_fold[cp - 0x80];
     return lookup(&data.fold, cp);
+}
+
+test "fold matches the Unicode ranges across both UTF-8 width boundaries" {
+    for (0..0x801) |i| {
+        const cp: u21 = @intCast(i);
+        try std.testing.expectEqual(lookup(&data.fold, cp), fold(cp));
+    }
 }
 
 /// Invalid bytes are independent sentinels outside the Unicode range.
