@@ -13,7 +13,7 @@
 //!   - Kamikaze concurrent swarm (-k) order-independent line equivalence
 //!
 //! Usage:
-//!   zig run scripts/oracle.zig [--target=DIR]
+//!   zig run scripts/oracle.zig -- [--zigrep PATH]
 const std = @import("std");
 const builtin = @import("builtin");
 const common = @import("common.zig");
@@ -395,10 +395,13 @@ fn runCmd(arena: Allocator, io: anytype, argv: []const []const u8) !CmdResult {
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    _ = args;
-
-    // Resolve binary path: prefer zig-out/bin/zigrep, fallback to zig-out/bin/zgrep
-    const exe = blk: {
+    // The build knows the actual install path, including a custom --prefix.
+    // Only a standalone invocation should discover a binary in zig-out.
+    const exe: []const u8 = if (args.len > 1 and std.mem.eql(u8, args[1], "--zigrep")) blk: {
+        if (args.len != 3) return error.ExpectedZigrepPath;
+        try std.Io.Dir.cwd().access(init.io, args[2], .{});
+        break :blk args[2];
+    } else blk: {
         const zigrep = if (builtin.os.tag == .windows) "zig-out/bin/zigrep.exe" else "zig-out/bin/zigrep";
         const zgrep = if (builtin.os.tag == .windows) "zig-out/bin/zgrep.exe" else "zig-out/bin/zgrep";
         if (std.Io.Dir.cwd().access(init.io, zigrep, .{})) |_| break :blk zigrep else |_| {}
@@ -697,9 +700,10 @@ pub fn main(init: std.process.Init) !void {
                 try std.fmt.allocPrint(arena, "{{ printf '{s}'; sleep 1; printf '{s}'; }} 2>/dev/null", .{ sc.input, second })
             else
                 try std.fmt.allocPrint(arena, "printf '{s}'", .{sc.input});
-            const cmd_z = try std.fmt.allocPrint(arena, "{s} | {s} {s}", .{ input_cmd, exe, sc.z_args });
+            // Keep arbitrary install paths out of the shell program.
+            const cmd_z = try std.fmt.allocPrint(arena, "{s} | \"$1\" {s}", .{ input_cmd, sc.z_args });
             const cmd_g = try std.fmt.allocPrint(arena, "{s} | grep {s}", .{ input_cmd, sc.g_args });
-            const z_res = runCmd(arena, init.io, &.{ "sh", "-c", cmd_z }) catch null;
+            const z_res = runCmd(arena, init.io, &.{ "sh", "-c", cmd_z, "oracle", exe }) catch null;
             const g_res = runCmd(arena, init.io, &.{ "sh", "-c", cmd_g }) catch null;
             if (z_res != null and g_res != null and z_res.?.code == g_res.?.code and std.mem.eql(u8, z_res.?.stdout, g_res.?.stdout)) {
                 passed += 1;
