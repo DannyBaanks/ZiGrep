@@ -153,7 +153,7 @@ const usage =
     \\      --type-not NAME
     \\                    skip a file type instead
     \\      --type-list    list every known type and exit
-    \\      --max-depth=N  do not descend below N levels (rg; long only)
+    \\      --max-depth=N  limit descent to N levels (0 skips directory operands)
     \\      --max-filesize=N[KMGT]
     \\                    skip files larger than N (rg)
     \\  -b, --byte-offset print the byte offset of each match in the file
@@ -383,7 +383,7 @@ pub const Options = struct {
     exclude_from: [8][]const u8 = undefined,
     exclude_from_count: usize = 0,
     /// `--max-depth=N` (rg; long only, `-d` is grep's --directories).
-    max_depth: usize = 0,
+    max_depth: ?usize = null,
     /// `--max-filesize=N[KMGT]` (rg): 0 = unlimited.
     max_filesize: usize = 0,
     /// M3: `--queries-file FILE` runs every JSONL query in this one process.
@@ -2850,6 +2850,9 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             continue;
         };
         if (info.kind != .directory and info.kind != .file) continue;
+        // Depth zero includes explicit files, but never opens a directory.
+        // Both walkers use zero internally for unlimited traversal.
+        if (info.kind == .directory and opts.max_depth == 0) continue;
         if (info.kind != .file) all_files = false;
         try valid_operands.append(arena, op);
     }
@@ -2860,9 +2863,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
     // streaming path (rg does not promise an order there either; --sort does).
     if (valid_operands.items.len > 1 and all_files) opts.sort = true;
 
-    if (valid_operands.items.len == 0 and had_error) {
-        return 2;
-    }
+    if (valid_operands.items.len == 0) return if (had_error) 2 else 1;
 
     // rg prints the header only with more than one input: with a single
     // file it would waste a line. The rule is about the FILES, not about the
@@ -2960,7 +2961,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             micro_tree_max_bytes,
             opts.io_engine_mode,
             &engine_state,
-            opts.max_depth,
+            opts.max_depth orelse 0,
             opts.max_filesize,
             &run_diag,
         ) catch |err| {
@@ -3046,7 +3047,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
             continue;
         };
         if (info.kind == .directory) {
-            walk.walk(init.io, arena, &.{op}, &files, &open_policies, &filter_engine, opts.nav_plan, opts.max_depth, opts.max_filesize) catch |err| {
+            walk.walk(init.io, arena, &.{op}, &files, &open_policies, &filter_engine, opts.nav_plan, opts.max_depth orelse 0, opts.max_filesize) catch |err| {
                 if (!opts.no_messages) writePathError(gpa, op, walkErrName(err), raw_stderr);
                 had_error = true;
             };
@@ -3807,6 +3808,13 @@ test "parseArgs: -S, -t/-T/--type-list, --binary-files, --exclude-from, --max-de
         var o: Options = .{};
         const a = [_][:0]const u8{ "zgrep", "--max-filesize=nope", "pat" };
         try std.testing.expectError(error.Usage, parseArgs(alloc, &a, &o));
+    }
+    {
+        var o: Options = .{};
+        try std.testing.expect(o.max_depth == null);
+        const a = [_][:0]const u8{ "zgrep", "--max-depth=0", "pat" };
+        _ = try parseArgs(alloc, &a, &o);
+        try std.testing.expect(o.max_depth == 0);
     }
     {
         var o: Options = .{};

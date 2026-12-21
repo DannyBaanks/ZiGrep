@@ -724,6 +724,7 @@ Verificado contra `rg` y `grep` en 25 casos (`evidence/feature-corpus/`):
   contra un modelo, en los cuatro caminos (sync, io_uring, enjambre, `-j1`).
   rg no es consistente aqui (decide por bloques de lectura), asi que no es
   la referencia.
+* `--max-depth 0` omite los directorios y busca en los archivos que indiques directamente. Sin esta opción, la búsqueda es recursiva.
 * `--max-depth 1` es exactamente `--nav=v^` (mismo caso en la conformance).
 
 ---

@@ -34,6 +34,18 @@ const TestCase = struct {
 
 const cases = [_]TestCase{
     .{
+        .name = "depth zero skips directory roots",
+        .zigrep_args = &.{ "--max-depth=0", "Searcher", "src" },
+        .rg_args = &.{ "--max-depth=0", "Searcher", "src" },
+        .expected_exit = 1,
+    },
+    .{
+        .name = "sorted depth zero skips directory roots",
+        .zigrep_args = &.{ "--sort", "--max-depth", "0", "Searcher", "src" },
+        .rg_args = &.{ "--sort", "path", "--max-depth", "0", "Searcher", "src" },
+        .expected_exit = 1,
+    },
+    .{
         .name = "literal 'Searcher' (-n)",
         .zigrep_args = &.{ "-n", "Searcher", "src" },
         .grep_args = &.{ "-rnIF", "Searcher", "src" },
@@ -275,7 +287,7 @@ const cases = [_]TestCase{
 
 // These records are created from this source so the differential suite never
 // depends on files under src/ (which change as ZiGrep evolves).
-const stable_fixture_path = ".scratch/oracle-differential-fixture.txt";
+const stable_fixture_path = "zig-out/oracle/fixture.txt";
 const stable_fixture =
     "alpha beta alpha\n" ++
     "beta\n" ++
@@ -296,6 +308,8 @@ const StableCase = struct {
 };
 
 const stable_cases = [_]StableCase{
+    .{ .name = "depth zero keeps an explicit file", .zigrep_args = &.{ "--max-depth=0", "alpha" }, .rg_args = &.{ "--max-depth=0", "alpha" } },
+    .{ .name = "patterns loaded from a nonempty file", .zigrep_args = &.{ "-F", "-f", stable_fixture_path }, .grep_args = &.{ "-F", "-f", stable_fixture_path }, .rg_args = &.{ "-F", "-f", stable_fixture_path } },
     .{ .name = "ERE anchor and repetition", .zigrep_args = &.{ "-n", "^a.*a$" }, .grep_args = &.{ "-nE", "^a.*a$" }, .rg_args = &.{ "-n", "^a.*a$" } },
     .{ .name = "basic regex -G interval", .zigrep_args = &.{ "-n", "-G", "a\\{2\\}" }, .grep_args = &.{ "-nG", "a\\{2\\}" } },
     .{ .name = "fixed string -F metacharacters", .zigrep_args = &.{ "-n", "-F", "a.*b" }, .grep_args = &.{ "-nF", "a.*b" }, .rg_args = &.{ "-n", "-F", "a.*b" } },
@@ -508,16 +522,16 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    // Stable byte-exact cases use a source-controlled fixture in .scratch.
+    // Stable byte-exact cases use a generated fixture in zig-out/oracle.
     // Unlike the legacy source-tree checks above, output order is significant.
     var total_tests = cases.len;
-    try std.Io.Dir.cwd().createDirPath(init.io, ".scratch");
+    try std.Io.Dir.cwd().createDirPath(init.io, "zig-out/oracle");
     try std.Io.Dir.cwd().writeFile(init.io, .{
         .sub_path = stable_fixture_path,
         .data = stable_fixture,
     });
-    const grep_exe = if (builtin.os.tag == .windows) "grep.exe" else "/usr/bin/grep";
-    const rg_exe = if (builtin.os.tag == .windows) "rg.exe" else "/usr/bin/rg";
+    const grep_exe = "grep";
+    const rg_exe = "rg";
     var evidence: std.ArrayList(u8) = .empty;
     try evidence.appendSlice(arena, "ZiGrep stable differential cases; output is stored as hexadecimal bytes.\n");
     try evidence.appendSlice(arena, "fixture_path=");
@@ -590,7 +604,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     try std.Io.Dir.cwd().writeFile(init.io, .{
-        .sub_path = ".scratch/oracle-differential-results.txt",
+        .sub_path = "zig-out/oracle/results.txt",
         .data = evidence.items,
     });
 
