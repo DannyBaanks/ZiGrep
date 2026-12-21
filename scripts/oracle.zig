@@ -288,6 +288,8 @@ const cases = [_]TestCase{
 // These records are created from this source so the differential suite never
 // depends on files under src/ (which change as ZiGrep evolves).
 const stable_fixture_path = "zig-out/oracle/fixture.txt";
+const bre_interval = "a\\{2\\}";
+const bre_interval_path = "zig-out/oracle/interval.bre";
 const stable_fixture =
     "alpha beta alpha\n" ++
     "beta\n" ++
@@ -311,7 +313,17 @@ const stable_cases = [_]StableCase{
     .{ .name = "depth zero keeps an explicit file", .zigrep_args = &.{ "--max-depth=0", "alpha" }, .rg_args = &.{ "--max-depth=0", "alpha" } },
     .{ .name = "patterns loaded from a nonempty file", .zigrep_args = &.{ "-F", "-f", stable_fixture_path }, .grep_args = &.{ "-F", "-f", stable_fixture_path }, .rg_args = &.{ "-F", "-f", stable_fixture_path } },
     .{ .name = "ERE anchor and repetition", .zigrep_args = &.{ "-n", "^a.*a$" }, .grep_args = &.{ "-nE", "^a.*a$" }, .rg_args = &.{ "-n", "^a.*a$" } },
-    .{ .name = "basic regex -G interval", .zigrep_args = &.{ "-n", "-G", "a\\{2\\}" }, .grep_args = &.{ "-nG", "a\\{2\\}" } },
+    .{
+        .name = "basic regex -G interval",
+        .zigrep_args = &.{ "-n", "-G", bre_interval },
+        // Git for Windows grep can reinterpret the braces on the command
+        // line. Feed it the same BRE bytes via -f, keeping ZiGrep on argv.
+        .grep_args = if (builtin.os.tag == .windows)
+            &.{ "-nG", "-f", bre_interval_path }
+        else
+            &.{ "-nG", bre_interval },
+        .rg_args = &.{ "-n", "a{2}" },
+    },
     .{ .name = "fixed string -F metacharacters", .zigrep_args = &.{ "-n", "-F", "a.*b" }, .grep_args = &.{ "-nF", "a.*b" }, .rg_args = &.{ "-n", "-F", "a.*b" } },
     .{ .name = "whole line -x -F", .zigrep_args = &.{ "-n", "-x", "-F", "red" }, .grep_args = &.{ "-nxF", "red" }, .rg_args = &.{ "-n", "-x", "-F", "red" } },
     .{ .name = "only matches -o", .zigrep_args = &.{ "-n", "-o", "red|blue" }, .grep_args = &.{ "-nEo", "red|blue" }, .rg_args = &.{ "-n", "-o", "red|blue" } },
@@ -530,6 +542,12 @@ pub fn main(init: std.process.Init) !void {
         .sub_path = stable_fixture_path,
         .data = stable_fixture,
     });
+    if (builtin.os.tag == .windows) {
+        try std.Io.Dir.cwd().writeFile(init.io, .{
+            .sub_path = bre_interval_path,
+            .data = bre_interval ++ "\n",
+        });
+    }
     const grep_exe = "grep";
     const rg_exe = "rg";
     var evidence: std.ArrayList(u8) = .empty;
