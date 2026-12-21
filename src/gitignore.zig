@@ -363,3 +363,17 @@ test "decide: file rules omit dir-only entries and preserve rule precedence" {
     const anchored_last = store.push(null, "./work", "repo/src", try parse(testing.allocator, "!keep.tmp\nrepo/src/nested/*.tmp\n")).?;
     try testing.expectEqual(@as(?bool, true), decide(anchored_last, "./work/nested", "keep.tmp", false, testGlob));
 }
+
+test "decide: gitignore double-star spans nested directories" {
+    var store: Store = .{ .gpa = testing.allocator };
+    defer store.deinit();
+    const root = store.push(null, ".", "", try parse(testing.allocator, "nested/**/blocked.tmp\n**/deep/*.log\n")).?;
+
+    // `**/` can match zero or several directory segments, while `*` stays
+    // within the final segment.
+    try testing.expectEqual(@as(?bool, true), decide(root, "nested", "blocked.tmp", false, testGlob));
+    try testing.expectEqual(@as(?bool, true), decide(root, "nested/a/b", "blocked.tmp", false, testGlob));
+    try testing.expectEqual(@as(?bool, true), decide(root, "deep", "root.log", false, testGlob));
+    try testing.expectEqual(@as(?bool, true), decide(root, "a/deep", "root.log", false, testGlob));
+    try testing.expectEqual(@as(?bool, null), decide(root, "a/deep/x", "too-deep.log", false, testGlob));
+}
