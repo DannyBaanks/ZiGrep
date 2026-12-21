@@ -273,7 +273,83 @@ const cases = [_]TestCase{
     },
 };
 
-fn runCmd(arena: Allocator, io: anytype, argv: []const []const u8) !struct { code: u8, stdout: []const u8, stderr: []const u8 } {
+// These records are created from this source so the differential suite never
+// depends on files under src/ (which change as ZiGrep evolves).
+const stable_fixture_path = ".scratch/oracle-differential-fixture.txt";
+const stable_fixture =
+    "alpha beta alpha\n" ++
+    "beta\n" ++
+    "red blue red\n" ++
+    "blue red\n" ++
+    "red\n" ++
+    "skip this\n" ++
+    "a.*b literal\n" ++
+    "aaa\n" ++
+    "plain\n";
+
+const StableCase = struct {
+    name: []const u8,
+    zigrep_args: []const []const u8,
+    grep_args: ?[]const []const u8 = null,
+    rg_args: ?[]const []const u8 = null,
+    expected_exit: u8 = 0,
+};
+
+const stable_cases = [_]StableCase{
+    .{ .name = "ERE anchor and repetition", .zigrep_args = &.{ "-n", "^a.*a$" }, .grep_args = &.{ "-nE", "^a.*a$" }, .rg_args = &.{ "-n", "^a.*a$" } },
+    .{ .name = "basic regex -G interval", .zigrep_args = &.{ "-n", "-G", "a\\{2\\}" }, .grep_args = &.{ "-nG", "a\\{2\\}" } },
+    .{ .name = "fixed string -F metacharacters", .zigrep_args = &.{ "-n", "-F", "a.*b" }, .grep_args = &.{ "-nF", "a.*b" }, .rg_args = &.{ "-n", "-F", "a.*b" } },
+    .{ .name = "whole line -x -F", .zigrep_args = &.{ "-n", "-x", "-F", "red" }, .grep_args = &.{ "-nxF", "red" }, .rg_args = &.{ "-n", "-x", "-F", "red" } },
+    .{ .name = "only matches -o", .zigrep_args = &.{ "-n", "-o", "red|blue" }, .grep_args = &.{ "-nEo", "red|blue" }, .rg_args = &.{ "-n", "-o", "red|blue" } },
+    .{ .name = "invert match -v", .zigrep_args = &.{ "-n", "-v", "-F", "skip" }, .grep_args = &.{ "-nvF", "skip" }, .rg_args = &.{ "-n", "-v", "-F", "skip" } },
+    .{ .name = "after context -A 1", .zigrep_args = &.{ "-n", "-A", "1", "-F", "beta" }, .grep_args = &.{ "-n", "-A", "1", "-F", "beta" }, .rg_args = &.{ "-n", "-A", "1", "-F", "beta" } },
+    .{ .name = "before context -B 1", .zigrep_args = &.{ "-n", "-B", "1", "-F", "skip" }, .grep_args = &.{ "-n", "-B", "1", "-F", "skip" }, .rg_args = &.{ "-n", "-B", "1", "-F", "skip" } },
+    .{ .name = "combined context -C 1", .zigrep_args = &.{ "-n", "-C", "1", "-F", "red" }, .grep_args = &.{ "-n", "-C", "1", "-F", "red" }, .rg_args = &.{ "-n", "-C", "1", "-F", "red" } },
+    .{ .name = "multiple fixed patterns", .zigrep_args = &.{ "-n", "-F", "-e", "red", "-e", "blue" }, .grep_args = &.{ "-nF", "-e", "red", "-e", "blue" }, .rg_args = &.{ "-n", "-F", "-e", "red", "-e", "blue" } },
+    .{ .name = "-o emits repeated matches", .zigrep_args = &.{ "-n", "-o", "-F", "red" }, .grep_args = &.{ "-n", "-o", "-F", "red" }, .rg_args = &.{ "-n", "-o", "-F", "red" } },
+    .{ .name = "combined -x -v", .zigrep_args = &.{ "-n", "-x", "-v", "-F", "red" }, .grep_args = &.{ "-nxvF", "red" }, .rg_args = &.{ "-n", "-x", "-v", "-F", "red" } },
+    .{ .name = "multiple patterns with whole line", .zigrep_args = &.{ "-n", "-x", "-F", "-e", "red", "-e", "blue" }, .grep_args = &.{ "-nxF", "-e", "red", "-e", "blue" }, .rg_args = &.{ "-n", "-x", "-F", "-e", "red", "-e", "blue" } },
+    .{ .name = "no match exit 1", .zigrep_args = &.{ "-n", "-F", "missing-token" }, .grep_args = &.{ "-nF", "missing-token" }, .rg_args = &.{ "-n", "-F", "missing-token" }, .expected_exit = 1 },
+};
+
+fn appendHex(list: *std.ArrayList(u8), allocator: Allocator, bytes: []const u8) !void {
+    for (bytes) |byte| {
+        const pair = try std.fmt.allocPrint(allocator, "{x:0>2}", .{byte});
+        try list.appendSlice(allocator, pair);
+    }
+}
+
+fn appendArgv(list: *std.ArrayList(u8), allocator: Allocator, argv: []const []const u8) !void {
+    for (argv, 0..) |arg, index| {
+        if (index != 0) try list.append(allocator, ' ');
+        try list.append(allocator, '"');
+        try list.appendSlice(allocator, arg);
+        try list.append(allocator, '"');
+    }
+}
+
+const CmdResult = struct { code: u8, stdout: []const u8, stderr: []const u8 };
+
+fn appendResultEvidence(
+    evidence: *std.ArrayList(u8),
+    allocator: Allocator,
+    label: []const u8,
+    argv: []const []const u8,
+    result: CmdResult,
+) !void {
+    try evidence.appendSlice(allocator, label);
+    try evidence.appendSlice(allocator, " argv=");
+    try appendArgv(evidence, allocator, argv);
+    const status = try std.fmt.allocPrint(allocator, "\n  exit={d} stdout_len={d} stdout_hex=", .{ result.code, result.stdout.len });
+    try evidence.appendSlice(allocator, status);
+    try appendHex(evidence, allocator, result.stdout);
+    const err_status = try std.fmt.allocPrint(allocator, "\n  stderr_len={d} stderr_hex=", .{result.stderr.len});
+    try evidence.appendSlice(allocator, err_status);
+    try appendHex(evidence, allocator, result.stderr);
+    try evidence.append(allocator, '\n');
+}
+
+fn runCmd(arena: Allocator, io: anytype, argv: []const []const u8) !CmdResult {
     const limit = std.Io.Limit.limited(16 << 20);
     const r = std.process.run(arena, io, .{
         .argv = argv,
@@ -432,10 +508,95 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    // Stable byte-exact cases use a source-controlled fixture in .scratch.
+    // Unlike the legacy source-tree checks above, output order is significant.
+    var total_tests = cases.len;
+    try std.Io.Dir.cwd().createDirPath(init.io, ".scratch");
+    try std.Io.Dir.cwd().writeFile(init.io, .{
+        .sub_path = stable_fixture_path,
+        .data = stable_fixture,
+    });
+    const grep_exe = if (builtin.os.tag == .windows) "grep.exe" else "/usr/bin/grep";
+    const rg_exe = if (builtin.os.tag == .windows) "rg.exe" else "/usr/bin/rg";
+    var evidence: std.ArrayList(u8) = .empty;
+    try evidence.appendSlice(arena, "ZiGrep stable differential cases; output is stored as hexadecimal bytes.\n");
+    try evidence.appendSlice(arena, "fixture_path=");
+    try evidence.appendSlice(arena, stable_fixture_path);
+    try evidence.appendSlice(arena, "\nfixture_hex=");
+    try appendHex(&evidence, arena, stable_fixture);
+    try evidence.append(arena, '\n');
+
+    for (stable_cases) |c| {
+        total_tests += 1;
+        var z_argv: std.ArrayList([]const u8) = .empty;
+        try z_argv.append(arena, exe);
+        try z_argv.appendSlice(arena, c.zigrep_args);
+        try z_argv.append(arena, stable_fixture_path);
+        const z_res = runCmd(arena, init.io, z_argv.items) catch |err| {
+            const failure = try std.fmt.allocPrint(arena, "case={s}\nERROR zigrep unavailable: {s}\n", .{ c.name, @errorName(err) });
+            try evidence.appendSlice(arena, failure);
+            common.printOut(init.io, "  [FAIL] {s:<42} failed to run zigrep: {s}\n", .{ c.name, @errorName(err) });
+            failed += 1;
+            continue;
+        };
+
+        try evidence.appendSlice(arena, "\ncase=");
+        try evidence.appendSlice(arena, c.name);
+        try evidence.append(arena, '\n');
+        try appendResultEvidence(&evidence, arena, "zigrep", z_argv.items, z_res);
+
+        var ok = z_res.code == c.expected_exit;
+        var reason: []const u8 = if (ok) "OK" else "EXPECTED_EXIT_MISMATCH";
+        const refs = [_]struct { label: []const u8, exe_path: []const u8, args: ?[]const []const u8 }{
+            .{ .label = "grep", .exe_path = grep_exe, .args = c.grep_args },
+            .{ .label = "rg", .exe_path = rg_exe, .args = c.rg_args },
+        };
+        for (refs) |ref| {
+            const ref_args = ref.args orelse continue;
+            var ref_argv: std.ArrayList([]const u8) = .empty;
+            try ref_argv.append(arena, ref.exe_path);
+            try ref_argv.appendSlice(arena, ref_args);
+            try ref_argv.append(arena, stable_fixture_path);
+            const ref_res = runCmd(arena, init.io, ref_argv.items) catch |err| {
+                const failure = try std.fmt.allocPrint(arena, "{s} unavailable: {s}\n", .{ ref.label, @errorName(err) });
+                try evidence.appendSlice(arena, failure);
+                ok = false;
+                reason = "REFERENCE_UNAVAILABLE";
+                continue;
+            };
+            try appendResultEvidence(&evidence, arena, ref.label, ref_argv.items, ref_res);
+            if (z_res.code != ref_res.code) {
+                ok = false;
+                reason = "EXIT_CODE_MISMATCH";
+            } else if (!std.mem.eql(u8, z_res.stdout, ref_res.stdout)) {
+                ok = false;
+                reason = "OUTPUT_BYTES_MISMATCH";
+                const diff = try std.fmt.allocPrint(arena, "DIFF {s}_stdout_hex=", .{ref.label});
+                try evidence.appendSlice(arena, diff);
+                try appendHex(&evidence, arena, z_res.stdout);
+                try evidence.appendSlice(arena, " reference_hex=");
+                try appendHex(&evidence, arena, ref_res.stdout);
+                try evidence.append(arena, '\n');
+            }
+        }
+        if (ok) {
+            passed += 1;
+            common.printOut(init.io, "  [PASS] {s:<42} (exit {d}, bytes {d})\n", .{ c.name, z_res.code, z_res.stdout.len });
+        } else {
+            failed += 1;
+            const failure = try std.fmt.allocPrint(arena, "FAIL reason={s}\n", .{reason});
+            try evidence.appendSlice(arena, failure);
+            common.printOut(init.io, "  [FAIL] {s:<42} reason={s} (zigrep code={d})\n", .{ c.name, reason, z_res.code });
+        }
+    }
+    try std.Io.Dir.cwd().writeFile(init.io, .{
+        .sub_path = ".scratch/oracle-differential-results.txt",
+        .data = evidence.items,
+    });
+
     // Stdin pipeline differential test (pipe -> zigrep vs pipe -> grep -n).
     // POSIX-only: it relies on `sh -c` and `printf`, which the native Windows
     // build cannot assume on PATH, so it is skipped there explicitly.
-    var total_tests = cases.len;
     if (builtin.os.tag != .windows) {
         // Each case: the same printf input piped into zigrep and into grep,
         // compared on exit code AND stdout bytes. `printf '\000'` writes a NUL.

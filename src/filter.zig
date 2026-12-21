@@ -1236,6 +1236,33 @@ test "FilterEngine: path globs use the path relative to the search root" {
     try std.testing.expect(!ex.isFileExcludedIn("src", "main.zig"));
 }
 
+test "FilterEngine: normalized paths and default exclusions with include globs" {
+    var engine = FilterEngine.init(std.testing.allocator);
+    defer engine.deinit();
+    engine.use_defaults = false;
+    const roots = [_][]const u8{".\\repo\\"};
+    engine.roots = &roots;
+    try engine.addIncludedPattern("packages/{core,cli}/src/**/*.ts");
+    try engine.addExcludedPattern("**/generated/**");
+
+    var path_buf: [128]u8 = undefined;
+    const normalized = engine.relPath(&path_buf, ".\\repo\\packages\\core\\src\\deep", "core.ts") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("packages/core/src/deep/core.ts", normalized);
+    try std.testing.expect(!engine.isFileExcludedIn(".\\repo\\packages\\core\\src\\deep", "core.ts"));
+    try std.testing.expect(!engine.isFileExcludedIn(".\\repo\\packages\\cli\\src", "cli.ts"));
+    try std.testing.expect(engine.isFileExcludedIn(".\\repo\\packages\\other\\src", "other.ts"));
+    try std.testing.expect(engine.isFileExcludedIn(".\\repo\\packages\\core\\src\\generated", "gen.ts"));
+
+    var defaults = FilterEngine.init(std.testing.allocator);
+    defer defaults.deinit();
+    const default_roots = [_][]const u8{"repo/"};
+    defaults.roots = &default_roots;
+    try defaults.addIncludedPattern("**/*.{d.ts,min.js,log}");
+    try std.testing.expect(!defaults.isFileExcludedIn("repo/types", "api.d.ts"));
+    try std.testing.expect(defaults.isFileExcludedIn("repo/assets", "bundle.min.js"));
+    try std.testing.expect(defaults.isFileExcludedIn("repo", "trace.log"));
+}
+
 test "FilterEngine: IgnoreFiles notes pyvenv.cfg and CACHEDIR.TAG and prunes below depth 0" {
     var engine = FilterEngine.init(std.testing.allocator);
     defer engine.deinit();

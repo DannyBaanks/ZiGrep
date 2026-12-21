@@ -167,6 +167,7 @@ fn walkOne(
                 gpa.free(item.path);
                 continue;
             }
+            defer gpa.free(item.path);
             try walkOne(io, gpa, item.path, item.policy, out, open_policies, depth + 1, filter_engine, ign, nav_plan, max_depth, max_filesize);
         } else {
             try appendFile(gpa, out, open_policies, item.path, item.policy);
@@ -190,5 +191,48 @@ test "childPath: no doubled separator and root handled" {
         const p = try vfs.joinPathSentinel(gpa, "/", "etc");
         defer gpa.free(p);
         try std.testing.expectEqualStrings("/etc", p);
+    }
+}
+
+test "walk: sorting is lexical and max depth stops at the requested directory" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "a", .default_dir);
+    try tmp.dir.createDir(io, "a/deep", .default_dir);
+    try tmp.dir.createDir(io, "z", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "root.txt", .data = "needle\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/child.txt", .data = "needle\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/deep/grandchild.txt", .data = "needle\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "z/child.txt", .data = "needle\n" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try std.fmt.bufPrintZ(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    try expectWalkSuffixes(gpa, root, 1, &.{"/root.txt"});
+    try expectWalkSuffixes(gpa, root, 2, &.{ "/a/child.txt", "/root.txt", "/z/child.txt" });
+    try expectWalkSuffixes(gpa, root, 0, &.{
+        "/a/child.txt",
+        "/a/deep/grandchild.txt",
+        "/root.txt",
+        "/z/child.txt",
+    });
+}
+
+fn expectWalkSuffixes(
+    gpa: Allocator,
+    root: [:0]const u8,
+    max_depth: usize,
+    suffixes: []const []const u8,
+) !void {
+    var found: std.ArrayList([:0]const u8) = .empty;
+    defer {
+        for (found.items) |path| gpa.free(path);
+        found.deinit(gpa);
+    }
+    try walk(std.testing.io, gpa, &.{root}, &found, null, null, null, max_depth, 0);
+    try std.testing.expectEqual(suffixes.len, found.items.len);
+    for (suffixes, found.items) |suffix, path| {
+        try std.testing.expect(std.mem.endsWith(u8, path, suffix));
     }
 }

@@ -504,6 +504,40 @@ test "emitLineEvent: match con span, bytes absolutos e inverted=false" {
     , out.items);
 }
 
+test "emitLineEvent: -o repite spans con offsets de byte tras UTF-8 y CRLF" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const line = "é hit hit";
+    // El registro anterior ocupa "ñ\r\n" (4 bytes). `line_start` ya apunta
+    // al primer byte de esta línea, después del CRLF; las columnas y offsets
+    // siguen siendo bytes aunque el prefijo contenga un carácter multibyte.
+    try emitLineEvent(&out, gpa, .{
+        .path = "crlf.txt",
+        .line_no = 2,
+        .line_start = 4,
+        .line_bytes = line,
+        .span = .{ .start = 3, .end = 6 },
+        .kind = .occurrence,
+        .text = line[3..6],
+    });
+    try emitLineEvent(&out, gpa, .{
+        .path = "crlf.txt",
+        .line_no = 2,
+        .line_start = 4,
+        .line_bytes = line,
+        .span = .{ .start = 7, .end = 10 },
+        .kind = .occurrence,
+        .text = line[7..10],
+    });
+    try std.testing.expectEqualStrings(
+        \\{"schema":"zgrep/1","type":"occurrence","path":"crlf.txt","line":2,"column":4,"byte_start":7,"byte_end":10,"match":"hit","text":"hit","inverted":false}
+        \\{"schema":"zgrep/1","type":"occurrence","path":"crlf.txt","line":2,"column":8,"byte_start":11,"byte_end":14,"match":"hit","text":"hit","inverted":false}
+        \\
+    , out.items);
+    try expectJsonlValid(gpa, out.items);
+}
+
 test "emitLineEvent: contexto sin span, campos null" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.testing.allocator);
