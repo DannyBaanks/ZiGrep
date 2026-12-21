@@ -1714,6 +1714,45 @@ test "regex: cached line scanners agree with the uncached loop" {
     }
 }
 
+test "regex: cached scanner agrees on absent bytes, anchors and empty matches" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pats = [_][]const u8{
+        "Q[0-9]{4}Z", "^Q[0-9]{4}Z$", "Q[0-9]{4}Z$", "^$", "x*", "^", "$", "a|",
+    };
+    const inputs = [_][]const u8{
+        "xy !?;:_- Q1234X\nxy !?;:_- Q1234Z\n",
+        "\nabc\n\n",
+        "zxx\r\nx\n",
+        "",
+        "prefix\x00Q1234Z\nsuffix\n",
+    };
+    for (pats) |pat| {
+        const prog = try compile(std.heap.page_allocator, try parse(a, pat, plain));
+        const fast = try Dfa.create(std.heap.page_allocator, prog);
+        const ref = try Dfa.create(std.heap.page_allocator, prog);
+        for (inputs) |data| {
+            for ([_]usize{ 0, data.len }) |from| {
+                for ([_]bool{ false, true }) |crlf| {
+                    var fast_nul: ?usize = null;
+                    var ref_nul: ?usize = null;
+                    const want = try ref.firstMatchingLineGeneral(false, data, from, data.len, crlf, &ref_nul);
+                    const got = try fast.firstMatchingLineImpl(false, data, from, data.len, crlf, &fast_nul);
+                    try std.testing.expectEqual(want, got);
+
+                    fast_nul = null;
+                    ref_nul = null;
+                    const want_nul = try ref.firstMatchingLineGeneral(true, data, from, data.len, crlf, &ref_nul);
+                    const got_nul = try fast.firstMatchingLineImpl(true, data, from, data.len, crlf, &fast_nul);
+                    try std.testing.expectEqual(want_nul, got_nul);
+                    try std.testing.expectEqual(ref_nul, fast_nul);
+                }
+            }
+        }
+    }
+}
+
 test "regex: one Dfa serves every mode of the line scanner" {
     // The per-thread Dfa is shared by the plain, NUL-stopping and --crlf
     // scans, so a transition cached by one mode (on NUL or CR) must not
