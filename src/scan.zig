@@ -172,18 +172,30 @@ pub fn decodeUtf16ToUtf8(gpa: Allocator, raw: []const u8, is_le: bool) Allocator
     // consume the prefix when it is actually present; otherwise the old
     // unconditional skip silently dropped the first code unit.
     var i: usize = if (isUtf16Bom(raw) != null) 2 else 0;
-    while (i + 1 < raw.len) : (i += 2) {
+    while (i + 1 < raw.len) {
         const u = if (is_le)
             @as(u16, raw[i]) | (@as(u16, raw[i + 1]) << 8)
         else
             @as(u16, raw[i + 1]) | (@as(u16, raw[i]) << 8);
-        if (u < 0x80) {
-            try out.append(gpa, @intCast(u));
+        var codepoint: u21 = u;
+        if (u >= 0xD800 and u <= 0xDBFF and raw.len - i >= 4) {
+            const low = if (is_le)
+                @as(u16, raw[i + 2]) | (@as(u16, raw[i + 3]) << 8)
+            else
+                @as(u16, raw[i + 3]) | (@as(u16, raw[i + 2]) << 8);
+            if (low >= 0xDC00 and low <= 0xDFFF) {
+                codepoint = 0x10000 + (@as(u21, u - 0xD800) << 10) + @as(u21, low - 0xDC00);
+                i += 2;
+            }
+        }
+        if (codepoint < 0x80) {
+            try out.append(gpa, @intCast(codepoint));
         } else {
             var buf: [4]u8 = undefined;
-            const len = std.unicode.utf8Encode(@intCast(u), &buf) catch 0;
+            const len = std.unicode.utf8Encode(codepoint, &buf) catch 0;
             if (len > 0) try out.appendSlice(gpa, buf[0..len]);
         }
+        i += 2;
     }
     return out.toOwnedSlice(gpa);
 }
@@ -2703,6 +2715,54 @@ test "searchBytes: UTF-16 without a BOM keeps the first code unit" {
         try std.testing.expect(ts.br.matched);
         try std.testing.expectEqual(@as(usize, 1), ts.br.lines);
         try std.testing.expectEqualStrings("HIT\n", out.items);
+    }
+}
+
+test "searchBytes: UTF-16 surrogate pairs keep -Fi, -o and -c parity with UTF-8" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const matcher = try search.build(arena.allocator(), &.{"𐐨"}, .{ .fixed = true, .icase = true });
+
+    // Two Deseret capital letters: one on a CRLF line and one on an EOF line
+    // without LF. Each is the UTF-16 pair D801 DC00 (LE or BE).
+    const utf8 = "x 𐐀\r\nY 𐐀";
+    const utf16le = [_]u8{
+        0xFF, 0xFE, 'x', 0, ' ', 0, 0x01, 0xD8, 0x00, 0xDC, '\r', 0, '\n', 0,
+        'Y', 0, ' ', 0, 0x01, 0xD8, 0x00, 0xDC,
+    };
+    const utf16be = [_]u8{
+        0xFE, 0xFF, 0, 'x', 0, ' ', 0xD8, 0x01, 0xDC, 0x00, 0, '\r', 0, '\n',
+        0, 'Y', 0, ' ', 0xD8, 0x01, 0xDC, 0x00,
+    };
+    const cases = [_][]const u8{
+        utf8,
+        &utf16le,
+        &utf16be,
+    };
+    const requests = [_]struct {
+        mode: Mode,
+        only_matching: bool,
+        expected: []const u8,
+    }{
+        .{ .mode = .lines, .only_matching = false, .expected = "x 𐐀\r\nY 𐐀\n" },
+        .{ .mode = .lines, .only_matching = true, .expected = "𐐀\n𐐀\n" },
+        .{ .mode = .count, .only_matching = false, .expected = "" },
+    };
+
+    for (cases) |raw| {
+        for (requests) |request| {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            const result = try searchBytes(gpa, raw, &matcher, "f", false, request.mode, false, .{
+                .encoding = .auto,
+                .crlf = true,
+                .only_matching = request.only_matching,
+            }, &out);
+            try std.testing.expect(result.br.matched);
+            try std.testing.expectEqual(@as(usize, 2), result.br.lines);
+            try std.testing.expectEqualStrings(request.expected, out.items);
+        }
     }
 }
 
