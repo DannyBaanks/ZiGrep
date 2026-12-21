@@ -1357,9 +1357,17 @@ fn scanBufferCount(data: []const u8, searcher: *const Searcher, config: ScanConf
     const fused = config.late_nul_from != null and searcher.supportsFindOrNul();
     res.nul_handled = fused;
 
+    // Logs often repeat the same literal at the start of successive records.
+    // Try that position only after a prefix hit. On a miss the normal search
+    // still sees the entire record, including any NUL before the next hit.
+    const can_repeat = searcher.kind == .literal and searcher.needle.len != 0 and
+        !searcher.word and !searcher.icase and searcher.wide == null;
+    var try_prefix = false;
     var pos: usize = 0;
     while (pos < data.len) {
-        const m = if (fused) blk: {
+        const m = if (try_prefix and std.mem.startsWith(u8, data[pos..], searcher.needle))
+            pos
+        else if (fused) blk: {
             const h = searcher.findOrNul(data, pos) orelse break;
             if (h.nul) {
                 res.nul_cut = if (std.mem.findScalarLast(u8, data[0..h.pos], sep)) |last| last + 1 else 0;
@@ -1382,6 +1390,7 @@ fn scanBufferCount(data: []const u8, searcher: *const Searcher, config: ScanConf
         if (config.max_count) |mc| if (res.lines >= mc) break;
 
         if (raw_end >= data.len) break;
+        try_prefix = can_repeat and m == pos;
         pos = raw_end + 1;
     }
     return res;
@@ -3139,6 +3148,29 @@ test "finishFile: sin salida del fichero no hay provenance (no se hashea)" {
 fn runBytes(data: []const u8, needle: []const u8, mode: Mode, allow_binary: bool, config: ScanConfig, out: *std.ArrayList(u8)) !TextScan {
     const searcher = Searcher.init(needle, .auto);
     return searchBytes(std.testing.allocator, data, &searcher, "f", false, mode, allow_binary, config, out);
+}
+
+test "searchBytes: repeated prefixes still respect record limits, word boundaries and late NULs" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const records = "event one\nevent two event\nother event\n\nevent\neventual\nev";
+    const counted = try runBytes(records, "event", .count, true, .{}, &out);
+    try std.testing.expectEqual(5, counted.br.lines);
+    const limited = try runBytes(records, "event", .count, true, .{ .max_count = 2 }, &out);
+    try std.testing.expectEqual(2, limited.br.lines);
+    var word = Searcher.init("event", .auto);
+    word.word = true;
+    const words = try searchBytes(gpa, records, &word, "f", false, .count, true, .{}, &out);
+    try std.testing.expectEqual(4, words.br.lines);
+
+    const before = ("x" ** binary_probe_bytes) ++ "\nevent one\nevent two\n";
+    inline for (.{ "event\x00", "eve\x00nt", "other\x00event" }) |last| {
+        const data = before ++ last ++ "\nevent";
+        const cut = try runBytes(data, "event", .count, false, .{}, &out);
+        try std.testing.expectEqual(2, cut.br.lines);
+        try std.testing.expectEqual(before.len, cut.searched);
+    }
 }
 
 test "searchBytes: -Fic counts long ASCII and Unicode equivalents before a late NUL" {
