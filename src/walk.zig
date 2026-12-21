@@ -1,6 +1,7 @@
 //! Directory walk. The VFS adapter retains the Linux getdents64 fast path and
 //! supplies native directory iteration on Windows.
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const filter = @import("filter.zig");
 const vfs = @import("vfs.zig");
@@ -21,15 +22,24 @@ pub const Item = struct {
     path: [:0]const u8,
     kind: vfs.EntryKind,
     policy: vfs.OpenPolicy,
+};
 
-    pub fn lessThan(_: void, a: Item, b: Item) bool {
-        return std.mem.order(u8, a.path, b.path) == .lt;
-    }
+const SiblingOrder = struct {
+    name_start: usize,
+    reverse: bool,
 
-    pub fn greaterThan(_: void, a: Item, b: Item) bool {
-        return std.mem.order(u8, a.path, b.path) == .gt;
+    fn lessThan(self: @This(), a: Item, b: Item) bool {
+        const order = std.mem.order(u8, a.path[self.name_start..], b.path[self.name_start..]);
+        return if (self.reverse) order == .gt else order == .lt;
     }
 };
+
+fn childNameStart(dir: []const u8) usize {
+    if (dir.len == 0 or std.mem.eql(u8, dir, ".")) return 0;
+    if (builtin.os.tag == .windows and dir.len == 2 and dir[1] == ':') return dir.len;
+    if (dir[dir.len - 1] == '/' or dir[dir.len - 1] == '\\') return dir.len;
+    return dir.len + std.fs.path.sep_str.len;
+}
 
 /// Appends every regular file reachable from `roots` to `out`.
 /// If `filter_engine` is provided, noisy directories (.git, node_modules, etc.)
@@ -152,12 +162,13 @@ fn walkOne(
         }
     }
 
-    // Keep directory traversal deterministic; Befunge '<' reverses siblings.
-    if (nav_plan != null and nav_plan.?.reverse_siblings) {
-        std.sort.pdq(Item, items.items, {}, Item.greaterThan);
-    } else {
-        std.sort.pdq(Item, items.items, {}, Item.lessThan);
-    }
+    // Every child path shares this prefix. Comparing only the basename keeps
+    // pdq from rescanning the directory path for each comparison.
+    const sibling_order = SiblingOrder{
+        .name_start = childNameStart(dir),
+        .reverse = nav_plan != null and nav_plan.?.reverse_siblings,
+    };
+    std.sort.pdq(Item, items.items, sibling_order, SiblingOrder.lessThan);
 
     for (items.items) |item| {
         if (item.kind == .directory) {
@@ -192,6 +203,30 @@ test "childPath: no doubled separator and root handled" {
         defer gpa.free(p);
         try std.testing.expectEqualStrings("/etc", p);
     }
+}
+
+test "walk: sibling order compares lexical names and reverses them" {
+    const prefix = "/a/long/shared/directory/";
+    const a: Item = .{ .path = prefix ++ "a", .kind = .file, .policy = .{} };
+    const aa: Item = .{ .path = prefix ++ "aa", .kind = .file, .policy = .{} };
+    const order = SiblingOrder{ .name_start = prefix.len, .reverse = false };
+    const reverse = SiblingOrder{ .name_start = prefix.len, .reverse = true };
+    try std.testing.expect(SiblingOrder.lessThan(order, a, aa));
+    try std.testing.expect(!SiblingOrder.lessThan(order, aa, a));
+    try std.testing.expect(SiblingOrder.lessThan(reverse, aa, a));
+    try std.testing.expect(!SiblingOrder.lessThan(reverse, a, aa));
+}
+
+test "walk: child-name offset follows VFS path joins" {
+    try std.testing.expectEqual(@as(usize, 0), childNameStart(""));
+    try std.testing.expectEqual(@as(usize, 0), childNameStart("."));
+    try std.testing.expectEqual("parent/".len, childNameStart("parent/"));
+    try std.testing.expectEqual("parent".len + std.fs.path.sep_str.len, childNameStart("parent"));
+    const drive_relative_start = if (builtin.os.tag == .windows)
+        "C:".len
+    else
+        "C:".len + std.fs.path.sep_str.len;
+    try std.testing.expectEqual(drive_relative_start, childNameStart("C:"));
 }
 
 test "walk: sorting is lexical and max depth stops at the requested directory" {
