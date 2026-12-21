@@ -436,6 +436,32 @@ zigrep --exclude-dir=build,dist,temp "patrón" /ruta/al/repo
 
 ## 3. Sistema de Filtrado e Ignore (`.dataignore`)
 
+### Filtrar rutas desde la terminal
+
+En 0.6.0-dev, usa `-g` o `--glob` para elegir archivos por nombre o por ruta.
+Protege el patrón con comillas simples para que el shell lo pase intacto.
+
+```bash
+zigrep -g '*.zig' -g '!vendor/' 'TODO' .
+zigrep --glob='src/**/*.{zig,c}' --glob='!**/generated/**' 'TODO' .
+zigrep --exclude='*.zig' --include='main.zig' 'TODO' .
+```
+
+La primera orden busca en archivos Zig y evita entrar en carpetas llamadas
+`vendor`. La segunda busca en `src` y omite el contenido generado. En la
+tercera, la última regla vuelve a admitir `main.zig`.
+
+La última regla que coincida decide entre `-g`, `--include`, `--exclude`
+y los patrones leídos en la posición de `--exclude-from`. Si hay alguna
+inclusión, los archivos que no coincidan con ninguna regla quedan fuera.
+Las exclusiones por tipo, los archivos de ignore y los filtros por defecto
+siguen aplicándose. Un patrón con `/` interna se evalúa desde la raíz de
+búsqueda. Una regla como `-g '!vendor/'` impide recorrer el directorio.
+Para recuperar un archivo dentro de él, asegúrate de que se pueda recorrer
+toda la ruta hasta ese archivo. Usa `--exclude` para filtrar solo archivos.
+
+### Reglas de exclusión
+
 `zigrep` incluye un **FilterEngine universal**:
 
 1. **Exclusiones por defecto (Out of the box):**

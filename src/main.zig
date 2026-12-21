@@ -36,7 +36,7 @@ const Algo = search.Algo;
 const Mode = scan.Mode;
 const Allocator = std.mem.Allocator;
 
-const version = "0.5.1-dev";
+const version = "0.6.0-dev";
 
 /// Size budget for the zero-thread micro-tree fast path: a tree whose regular
 /// files add up to less than this is scanned on the calling thread, with no
@@ -213,6 +213,8 @@ const usage =
     \\                    skip file extensions (e.g. log,tmp,lock)
     \\      --include-ext=EXT
     \\                    only search file extensions (e.g. zig,rs,py)
+    \\  -g, --glob=GLOB   include files, or use !GLOB to exclude files and
+    \\                    directories. Last matching glob wins.
     \\      --exclude=GLOB
     \\                    skip files matching GLOB (e.g. *.min.js)
     \\      --exclude-from=FILE
@@ -294,6 +296,7 @@ const GlobArg = union(enum) {
     include: []const u8,
     exclude: []const u8,
     exclude_from: []const u8,
+    glob: []const u8,
 };
 
 pub const Options = struct {
@@ -881,6 +884,7 @@ fn applyTypes(filter_engine: *filter.FilterEngine, opts: *const Options) void {
 }
 
 fn appendGlob(opts: *Options, glob: GlobArg, arg: []const u8) usage_error!void {
+    if (glob == .glob and glob.glob.len == 0) return;
     if (opts.glob_count == opts.globs.len) {
         opts.fail = .{ .what = "too many file glob options (max 136)", .arg = arg };
         return error.Usage;
@@ -899,6 +903,10 @@ fn appendGlob(opts: *Options, glob: GlobArg, arg: []const u8) usage_error!void {
 fn applyGlobs(io: std.Io, arena: Allocator, filter_engine: *filter.FilterEngine, opts: *const Options) !void {
     for (opts.globs[0..opts.glob_count]) |glob| {
         const path = switch (glob) {
+            .glob => |pat| {
+                try filter_engine.addGlob(pat);
+                continue;
+            },
             .include => |pat| {
                 try filter_engine.addIncludedPattern(pat);
                 continue;
@@ -1684,6 +1692,15 @@ pub fn parseArgs(allocator: Allocator, args: []const [:0]const u8, opts: *Option
                     opts.include_exts[opts.include_exts_count] = trimQuotes(args[i]);
                     opts.include_exts_count += 1;
                 }
+            } else if (std.mem.startsWith(u8, body, "glob=")) {
+                try appendGlob(opts, .{ .glob = trimQuotes(body["glob=".len..]) }, a);
+            } else if (std.mem.eql(u8, body, "glob")) {
+                i += 1;
+                if (i >= args.len) {
+                    opts.fail = .{ .what = "option requires an argument", .arg = a };
+                    return error.Usage;
+                }
+                try appendGlob(opts, .{ .glob = trimQuotes(args[i]) }, a);
             } else if (std.mem.startsWith(u8, body, "exclude=")) {
                 try appendGlob(opts, .{ .exclude = trimQuotes(body["exclude=".len..]) }, a);
             } else if (std.mem.eql(u8, body, "exclude")) {
@@ -1819,6 +1836,19 @@ pub fn parseArgs(allocator: Allocator, args: []const [:0]const u8, opts: *Option
                 'V' => {
                     opts.print_version = true;
                     return .{ .pattern = "", .operands = &[_][:0]const u8{} };
+                },
+                'g' => {
+                    const rest = chars[ci + 1 ..];
+                    const value: []const u8 = if (rest.len > 0) rest else blk: {
+                        i += 1;
+                        if (i >= args.len) {
+                            opts.fail = .{ .what = "option requires an argument", .arg = a };
+                            return error.Usage;
+                        }
+                        break :blk args[i];
+                    };
+                    try appendGlob(opts, .{ .glob = trimQuotes(value) }, a);
+                    ci = chars.len;
                 },
                 'e' => {
                     const rest = chars[ci + 1 ..];
@@ -2189,14 +2219,14 @@ const batch_long_valued = [_][]const u8{
     "include",       "exclude",        "exclude-dir",  "include-ext",
     "exclude-ext",   "type",           "type-not",     "max-depth",
     "max-filesize",  "replace",        "nav",          "befunge",
-    "encoding",
+    "encoding",      "glob",
 };
 /// Long flags whose value only comes after `=`.
 const batch_long_eq_only = [_][]const u8{ "json", "color", "binary-files" };
 /// Short flags without a value (they may be clustered: `-iw`).
 const batch_short_flags = "rIEGnsxoSzUbZ0FiyvwclLqHhap";
 /// Short flags with a value: the rest of the cluster or the next token.
-const batch_short_valued = "tmNABC";
+const batch_short_valued = "tmNABCg";
 
 fn inFlagList(list: []const []const u8, name: []const u8) bool {
     for (list) |n| if (std.mem.eql(u8, n, name)) return true;
@@ -4358,6 +4388,32 @@ test "parseArgs: options after pattern and mixed include globs" {
     try std.testing.expectEqualStrings("dir2", p.operands[1]);
 }
 
+test "glob flags support clusters, separate values and later file overrides" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var opts: Options = .{};
+    const args = [_][:0]const u8{
+        "zgrep", "-ig*.zig", "-g", "!build/", "HIT", "--glob=!skip.zig",
+        "--glob", "skip.zig", "--exclude=omit.zig",
+    };
+    const parsed = try parseArgs(a, &args, &opts);
+    try std.testing.expectEqualStrings("HIT", parsed.pattern);
+    try std.testing.expect(opts.ignore_case);
+    var engine = filter.FilterEngine.init(std.testing.allocator);
+    defer engine.deinit();
+    try applyGlobs(std.testing.io, a, &engine, &opts);
+    try std.testing.expect(engine.isDirExcluded("build"));
+    try std.testing.expect(!engine.isDirExcluded("src"));
+    try std.testing.expect(!engine.isFileExcluded("skip.zig"));
+    try std.testing.expect(engine.isFileExcluded("omit.zig"));
+    try std.testing.expect(engine.isFileExcluded("other.txt"));
+    for ([_][:0]const u8{ "-g", "--glob" }) |flag| {
+        var missing: Options = .{};
+        try std.testing.expectError(error.Usage, parseArgs(a, &.{ "zgrep", "HIT", flag }, &missing));
+    }
+}
+
 test "include and exclude preserve argv order for names and paths" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -4581,6 +4637,8 @@ test "batchFlagNotAllowed: un lote solo acepta banderas de coincidencia y salida
         &.{"src"},
         &.{"-A"}, // value missing: it would swallow the batch's own -e
         &.{"--include"},
+        &.{"--glob"},
+        &.{"-ig"},
     };
     for (refused) |flags| {
         try std.testing.expect(batchFlagNotAllowed(flags) != null);
@@ -4602,6 +4660,9 @@ test "batchFlagNotAllowed: un lote solo acepta banderas de coincidencia y salida
         &.{ "-t", "zig" },
         &.{"--type-not=md"},
         &.{ "--include", "*.zig" },
+        &.{ "-g", "!build/" },
+        &.{"-ig*.zig"},
+        &.{ "--glob", "*.zig" },
         &.{"--exclude=*.md"},
         &.{ "--max-depth", "2" },
         &.{"-S"},

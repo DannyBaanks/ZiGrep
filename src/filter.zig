@@ -496,6 +496,7 @@ pub fn isPathGlob(pattern: []const u8) bool {
 /// `*.ext` and `**/*.ext` do not reparse a glob for each file.
 const CliGlob = struct {
     include: bool,
+    scope: enum { files, both, dirs } = .files,
     pattern: []const u8,
     path: bool,
     suffix: ?[]const u8,
@@ -544,6 +545,7 @@ pub const FilterEngine = struct {
     included_exts: std.ArrayList([]const u8),
     patterns: std.ArrayList(CliGlob) = .empty,
     has_include_pattern: bool = false,
+    has_dir_globs: bool = false,
     /// Exact file names from the type registry (`Dockerfile`, `Makefile`):
     /// they are not extensions, so `matchesExt` (which needs a '.' before the
     /// extension) never matched them and `-t docker` missed `Dockerfile`.
@@ -641,33 +643,44 @@ pub const FilterEngine = struct {
         try self.included_names.append(self.gpa, dup);
     }
 
-    fn addPattern(self: *FilterEngine, pattern: []const u8, include: bool) !void {
+    fn addPattern(self: *FilterEngine, pattern: []const u8, include: bool, dirs: bool) !void {
         const dup = try self.gpa.dupe(u8, pattern);
         errdefer self.gpa.free(dup);
-        const rule = compileCliGlob(dup, include);
+        var rule = compileCliGlob(dup, include);
+        if (dirs) rule.scope = if (std.mem.endsWith(u8, dup, "/")) .dirs else .both;
         try self.patterns.append(self.gpa, rule);
         if (rule.path) self.has_path_patterns = true;
         if (include) self.has_include_pattern = true;
+        if (dirs and !include) self.has_dir_globs = true;
+    }
+
+    /// Only -g/--glob interpret a leading ! and participate in directory pruning.
+    pub fn addGlob(self: *FilterEngine, pattern: []const u8) !void {
+        if (pattern.len == 0) return;
+        const negative = pattern.len > 1 and pattern[0] == '!';
+        try self.addPattern(if (negative) pattern[1..] else pattern, !negative, true);
     }
 
     pub fn addExcludedPattern(self: *FilterEngine, pattern: []const u8) !void {
-        try self.addPattern(pattern, false);
+        try self.addPattern(pattern, false, false);
     }
 
     pub fn addIncludedPattern(self: *FilterEngine, pattern: []const u8) !void {
-        try self.addPattern(pattern, true);
+        try self.addPattern(pattern, true, false);
     }
 
     // The last matching CLI glob wins. An include still restricts unmatched
     // names, and a positive match cannot bypass ignore rules or type filters.
-    fn excludedByGlob(self: *const FilterEngine, name: []const u8, rel: ?[]const u8) bool {
+    fn excludedByGlob(self: *const FilterEngine, name: []const u8, rel: ?[]const u8, is_dir: bool) bool {
         var i = self.patterns.items.len;
         while (i > 0) {
             i -= 1;
             const rule = self.patterns.items[i];
+            if (if (is_dir) rule.scope == .files else rule.scope == .dirs) continue;
             if (matchesCliGlob(rule, name, rel)) return !rule.include;
         }
-        return self.has_include_pattern;
+        // Unmatched directories may still contain matching files.
+        return !is_dir and self.has_include_pattern;
     }
 
     /// Which ignore files a directory holds. A walker that has already listed
@@ -871,6 +884,11 @@ pub const FilterEngine = struct {
             if (globMatch(dir_name, ex)) return true;
         }
 
+        if (self.has_dir_globs) {
+            var buf: [4096]u8 = undefined;
+            const rel = if (self.has_path_patterns) self.relPath(&buf, dir, dir_name) else null;
+            if (self.excludedByGlob(dir_name, rel, true)) return true;
+        }
         return ignoredByRules(node, dir, dir_name, true);
     }
 
@@ -957,7 +975,7 @@ pub const FilterEngine = struct {
             if (std.mem.eql(u8, file_name, n)) return true;
         }
 
-        if (self.excludedByGlob(file_name, rel)) return true;
+        if (self.excludedByGlob(file_name, rel, false)) return true;
         if (ignoredByRules(node, dir, file_name, false)) return true;
 
         // Explicit file types and extensions form a separate allowlist.
@@ -1350,4 +1368,24 @@ test "FilterEngine: IgnoreFiles notes pyvenv.cfg and CACHEDIR.TAG and prunes bel
 
     engine.use_defaults = false;
     try std.testing.expect(!engine.shouldPruneMarkedDir(p_venv, 1));
+}
+
+test "glob directory exclusions use relative paths and leave other ancestors traversable" {
+    var engine = FilterEngine.init(std.testing.allocator);
+    defer engine.deinit();
+    engine.roots = &.{"repo"};
+    try engine.addGlob("*.zig");
+    try engine.addGlob("!nested/**");
+    try engine.addGlob("nested/**/*.zig");
+    try std.testing.expect(!engine.isDirExcludedAt(null, "repo", "nested"));
+    try std.testing.expect(engine.isDirExcludedAt(null, "repo/nested", "deep"));
+    try std.testing.expect(!engine.isFileExcludedIn("repo/nested", "keep.zig"));
+    try engine.addGlob("nested/deep/");
+    try std.testing.expect(!engine.isDirExcludedAt(null, "repo/nested", "deep"));
+    try engine.addGlob("!cache/");
+    try std.testing.expect(engine.isDirExcluded("cache"));
+    try engine.addGlob("cache");
+    try std.testing.expect(!engine.isFileExcluded("cache"));
+    try engine.addGlob("!cache/");
+    try std.testing.expect(!engine.isFileExcluded("cache"));
 }
