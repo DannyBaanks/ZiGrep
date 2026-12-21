@@ -1314,6 +1314,40 @@ fn binaryFile(
     return ts;
 }
 
+// Long s and the Kelvin sign are the only non-ASCII members of ASCII
+// simple-fold classes. Check both in one pass. Only the lead byte must be
+// inside the vector, so a sequence spanning two blocks is still recognized.
+fn hasWideAsciiFold(data: []const u8) bool {
+    const V = @Vector(32, u8);
+    const long_s: V = @splat("ſ"[0]);
+    const kelvin: V = @splat("K"[0]);
+    var i: usize = 0;
+    while (data.len - i >= 32) : (i += 32) {
+        const block: V = data[i..][0..32].*;
+        var mask: u32 = @bitCast((block == long_s) | (block == kelvin));
+        while (mask != 0) : (mask &= mask - 1) {
+            const tail = data[i + @ctz(mask) ..];
+            if (std.mem.startsWith(u8, tail, "ſ") or std.mem.startsWith(u8, tail, "K")) return true;
+        }
+    }
+    return std.mem.find(u8, data[i..], "ſ") != null or std.mem.find(u8, data[i..], "K") != null;
+}
+
+test "wide ASCII fold probe handles vector boundaries and truncated UTF-8" {
+    var data = [_]u8{'x'} ** 100;
+    for ([_][]const u8{ "ſ", "K", "Å", "€", "\xc5", "\xe2\x84" }) |seq| {
+        for (0..97) |i| {
+            const end = i + seq.len;
+            @memcpy(data[i..end], seq);
+            const expected = std.mem.eql(u8, seq, "ſ") or std.mem.eql(u8, seq, "K");
+            try std.testing.expectEqual(expected, hasWideAsciiFold(data[0..end]));
+            try std.testing.expectEqual(expected, hasWideAsciiFold(&data));
+            try std.testing.expect(!hasWideAsciiFold(data[0 .. end - 1]));
+            @memset(data[i..end], 'x');
+        }
+    }
+}
+
 pub fn scanBuffer(
     gpa: Allocator,
     data: []const u8,
@@ -1336,7 +1370,7 @@ pub fn scanBuffer(
     // ASCII literals retain their SIMD kernel unless a non-ASCII equivalent
     // could occur. Decide once per buffer, never once per occurrence.
     if (searcher.wide) |wide| {
-        if (wide.ascii and std.mem.find(u8, data, "ſ") == null and std.mem.find(u8, data, "K") == null) {
+        if (wide.ascii and !hasWideAsciiFold(data)) {
             selected = searcher.*;
             selected.wide = null;
             searcher = &selected;
