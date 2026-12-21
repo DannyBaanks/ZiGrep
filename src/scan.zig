@@ -3141,6 +3141,35 @@ fn runBytes(data: []const u8, needle: []const u8, mode: Mode, allow_binary: bool
     return searchBytes(std.testing.allocator, data, &searcher, "f", false, mode, allow_binary, config, out);
 }
 
+test "searchBytes: -Fic counts long ASCII and Unicode equivalents before a late NUL" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pattern = "kilo-status-123456";
+    const matcher = try search.build(a, &.{pattern}, .{ .fixed = true, .icase = true });
+    // Put the Kelvin sign across a SIMD block boundary. Both paths must
+    // count records, even when a record contains two matches.
+    for ([_][]const u8{ "KILO-STATUS-123456", "KILO-ſTATUS-123456" }) |text| {
+        var input: std.ArrayList(u8) = .empty;
+        try input.appendNTimes(a, 'x', 31);
+        try input.appendSlice(a, text);
+        try input.appendSlice(a, " " ++ pattern ++ "\r\n");
+        try input.appendNTimes(a, 'x', binary_probe_bytes);
+        try input.appendSlice(a, text);
+        try input.append(a, '\n');
+        const cut = input.items.len;
+        try input.appendSlice(a, pattern ++ "\x00\n" ++ pattern);
+        var out: std.ArrayList(u8) = .empty;
+        const result = try searchBytes(a, input.items, &matcher, "f", false, .count, false, .{ .crlf = true }, &out);
+        try std.testing.expectEqual(2, result.br.lines);
+        try std.testing.expectEqual(cut, result.searched);
+        const limited = try searchBytes(a, input.items, &matcher, "f", false, .count, false, .{ .max_count = 1 }, &out);
+        try std.testing.expectEqual(1, limited.br.lines);
+        const all = try searchBytes(a, input.items, &matcher, "f", false, .count, true, .{}, &out);
+        try std.testing.expectEqual(4, all.br.lines);
+    }
+}
+
 test "searchBytes: the binary rule (NUL in the probe window, NUL later, -a, -z)" {
     const gpa = std.testing.allocator;
     var pad: std.ArrayList(u8) = .empty;
