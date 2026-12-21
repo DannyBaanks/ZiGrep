@@ -364,6 +364,8 @@ const stable_cases = [_]StableCase{
             &.{ "-nG", bre_interval },
         .rg_args = &.{ "-n", "a{2}" },
     },
+    .{ .name = "BRE treats backslash d as d", .zigrep_args = &.{ "-n", "-G", "\\d" }, .grep_args = &.{ "-nG", "\\d" }, .rg_args = &.{ "-n", "-F", "d" } },
+    .{ .name = "BRE treats backslash D as D", .zigrep_args = &.{ "-n", "-G", "-i", "\\D" }, .grep_args = &.{ "-nGi", "\\D" }, .rg_args = &.{ "-n", "-i", "-F", "D" } },
     .{ .name = "fixed string -F metacharacters", .zigrep_args = &.{ "-n", "-F", "a.*b" }, .grep_args = &.{ "-nF", "a.*b" }, .rg_args = &.{ "-n", "-F", "a.*b" } },
     .{ .name = "whole line -x -F", .zigrep_args = &.{ "-n", "-x", "-F", "red" }, .grep_args = &.{ "-nxF", "red" }, .rg_args = &.{ "-n", "-x", "-F", "red" } },
     .{ .name = "only matches -o", .zigrep_args = &.{ "-n", "-o", "red|blue" }, .grep_args = &.{ "-nEo", "red|blue" }, .rg_args = &.{ "-n", "-o", "red|blue" } },

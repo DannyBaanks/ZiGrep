@@ -47,8 +47,10 @@ def grep_args(rec, extra):
     return a
 
 def for_grep(rec):
-    """GNU grep -E/-G has no \\d / \\D (zgrep and rg do): give grep the
-    equivalent class. The generator never puts a literal backslash before d."""
+    """Translate ZiGrep's extended digit escapes for GNU grep -E.
+    Basic and fixed patterns already have the same meaning on both sides."""
+    if rec["fixed"] or rec.get("bre"):
+        return rec
     r = dict(rec)
     r["patterns"] = [p.replace("\\D", "[^0-9]").replace("\\d", "[0-9]") for p in rec["patterns"]]
     return r
@@ -141,7 +143,7 @@ def main():
                 rej += int(tok.split("=")[1])
         for line in open(os.path.join(d, "divergences.jsonl")):
             r = json.loads(line)
-            key = (r["what"], tuple(r["patterns"]), r["fixed"], r["icase"], r["word"], r["line"], r["invert"])
+            key = (r["what"], tuple(r["patterns"]), r["fixed"], r.get("bre", False), r["icase"], r["word"], r["line"], r["invert"])
             recs.setdefault(key, r)
     secs = time.time() - t0
 
