@@ -1357,16 +1357,17 @@ fn scanBufferCount(data: []const u8, searcher: *const Searcher, config: ScanConf
     const fused = config.late_nul_from != null and searcher.supportsFindOrNul();
     res.nul_handled = fused;
 
-    // Logs often repeat the same literal at the start of successive records.
-    // Try that position only after a prefix hit. On a miss the normal search
-    // still sees the entire record, including any NUL before the next hit.
+    // Logs often repeat the same short header through the first literal hit.
+    // Matching every byte through that hit preserves any skipped records,
+    // proves the offset is still the first hit and respects the NUL cutoff.
+    // Limit the speculative comparison to one 32-byte block.
     const can_repeat = searcher.kind == .literal and searcher.needle.len != 0 and
         !searcher.word and !searcher.icase and searcher.wide == null;
-    var try_prefix = false;
+    var prefix: []const u8 = "";
     var pos: usize = 0;
     while (pos < data.len) {
-        const m = if (try_prefix and std.mem.startsWith(u8, data[pos..], searcher.needle))
-            pos
+        const m = if (prefix.len != 0 and std.mem.startsWith(u8, data[pos..], prefix))
+            pos + (prefix.len - searcher.needle.len)
         else if (fused) blk: {
             const h = searcher.findOrNul(data, pos) orelse break;
             if (h.nul) {
@@ -1390,7 +1391,10 @@ fn scanBufferCount(data: []const u8, searcher: *const Searcher, config: ScanConf
         if (config.max_count) |mc| if (res.lines >= mc) break;
 
         if (raw_end >= data.len) break;
-        try_prefix = can_repeat and m == pos;
+        prefix = if (can_repeat and m - pos + searcher.needle.len <= 32)
+            data[pos .. m + searcher.needle.len]
+        else
+            "";
         pos = raw_end + 1;
     }
     return res;
@@ -3171,6 +3175,22 @@ test "searchBytes: repeated prefixes still respect record limits, word boundarie
         try std.testing.expectEqual(2, cut.br.lines);
         try std.testing.expectEqual(before.len, cut.searched);
     }
+}
+
+test "searchBytes: a repeated literal offset must also match the preceding bytes" {
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    // A hit at the previous offset can hide an earlier, separate record.
+    const prefix = "header=hit\nheader=hit\n";
+    const changed = try runBytes(prefix ++ "hit\n...hit\nheader=hit", "hit", .count, true, .{}, &out);
+    try std.testing.expectEqual(5, changed.br.lines);
+
+    // The same offset can also land beyond the binary cutoff.
+    const before = ("x" ** binary_probe_bytes) ++ "\n" ++ prefix;
+    const cut = try runBytes(before ++ "head\x00r=hit\nheader=hit", "hit", .count, false, .{}, &out);
+    try std.testing.expectEqual(2, cut.br.lines);
+    try std.testing.expectEqual(before.len, cut.searched);
 }
 
 test "searchBytes: -Fic counts long ASCII and Unicode equivalents before a late NUL" {
