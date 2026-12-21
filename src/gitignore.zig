@@ -42,7 +42,12 @@ pub const Node = struct {
     /// file is two levels above a search root `src/app`.
     prefix: []const u8,
     rules: []const Rule,
+    /// The same rules without directory-only entries, for file decisions.
+    /// Aliases `rules` when there is nothing to filter.
+    file_rules: []const Rule,
+    owns_file_rules: bool,
     has_anchored: bool,
+    file_has_anchored: bool,
     /// Ownership list of every node the Store created (not a scope link).
     next_owned: ?*Node = null,
 };
@@ -104,6 +109,7 @@ pub const Store = struct {
         while (cur) |n| {
             cur = n.next_owned;
             for (n.rules) |r| self.gpa.free(r.glob);
+            if (n.owns_file_rules) self.gpa.free(n.file_rules);
             self.gpa.free(n.rules);
             self.gpa.free(n.base);
             self.gpa.free(n.prefix);
@@ -139,6 +145,27 @@ pub const Store = struct {
     }
 
     fn newNode(self: *Store, parent: ?*const Node, base: []const u8, prefix: []const u8, rules: []Rule) Allocator.Error!*Node {
+        var file_rules: []const Rule = rules;
+        var owns_file_rules = false;
+        var file_rule_count: usize = 0;
+        for (rules) |r| if (!r.dir_only) {
+            file_rule_count += 1;
+        };
+        if (file_rule_count < rules.len) {
+            if (file_rule_count == 0) {
+                file_rules = rules[0..0];
+            } else {
+                const filtered = try self.gpa.alloc(Rule, file_rule_count);
+                var at: usize = 0;
+                for (rules) |r| if (!r.dir_only) {
+                    filtered[at] = r;
+                    at += 1;
+                };
+                file_rules = filtered;
+                owns_file_rules = true;
+            }
+        }
+        errdefer if (owns_file_rules) self.gpa.free(file_rules);
         const node = try self.gpa.create(Node);
         errdefer self.gpa.destroy(node);
         const base_dup = try self.gpa.dupe(u8, base);
@@ -149,12 +176,17 @@ pub const Store = struct {
         }
         var has_anchored = false;
         for (rules) |r| has_anchored = has_anchored or r.anchored;
+        var file_has_anchored = false;
+        for (file_rules) |r| file_has_anchored = file_has_anchored or r.anchored;
         node.* = .{
             .parent = parent,
             .base = base_dup,
             .prefix = prefix_dup,
             .rules = rules,
+            .file_rules = file_rules,
+            .owns_file_rules = owns_file_rules,
             .has_anchored = has_anchored,
+            .file_has_anchored = file_has_anchored,
         };
         return node;
     }
@@ -210,15 +242,16 @@ pub fn decide(node: ?*const Node, dir: []const u8, name: []const u8, is_dir: boo
     var buf: [4096]u8 = undefined;
     var cur = node;
     while (cur) |n| : (cur = n.parent) {
+        const rules = if (is_dir) n.rules else n.file_rules;
+        const has_anchored = if (is_dir) n.has_anchored else n.file_has_anchored;
         var rel: ?[]const u8 = null;
-        if (n.has_anchored) {
+        if (has_anchored) {
             if (subdirOf(dir, n.base)) |sub| rel = joinRel(&buf, n.prefix, sub, name);
         }
-        var i = n.rules.len;
+        var i = rules.len;
         while (i > 0) {
             i -= 1;
-            const r = n.rules[i];
-            if (r.dir_only and !is_dir) continue;
+            const r = rules[i];
             const hit = if (r.anchored)
                 (if (rel) |p| match(p, r.glob) else false)
             else
@@ -317,4 +350,16 @@ test "decide: rules from an ancestor of the search root use the prefix" {
     try testing.expectEqual(@as(?bool, true), decide(n, "/r/src", "a.tmp", false, testGlob));
     try testing.expectEqual(@as(?bool, null), decide(n, "/r/src/deep", "a.tmp", false, testGlob));
     try testing.expectEqual(@as(?bool, null), decide(n, "/r/src", "top", true, testGlob));
+}
+
+test "decide: file rules omit dir-only entries and preserve rule precedence" {
+    var store: Store = .{ .gpa = testing.allocator };
+    defer store.deinit();
+    const mixed = store.push(null, ".", "", try parse(testing.allocator, "/nested/\n*.tmp\n!keep.tmp\n")).?;
+    try testing.expectEqual(@as(?bool, false), decide(mixed, "nested", "keep.tmp", false, testGlob));
+    try testing.expectEqual(@as(?bool, true), decide(mixed, "nested", "other.tmp", false, testGlob));
+    try testing.expectEqual(@as(?bool, true), decide(mixed, ".", "nested", true, testGlob));
+
+    const anchored_last = store.push(null, "./work", "repo/src", try parse(testing.allocator, "!keep.tmp\nrepo/src/nested/*.tmp\n")).?;
+    try testing.expectEqual(@as(?bool, true), decide(anchored_last, "./work/nested", "keep.tmp", false, testGlob));
 }
