@@ -101,6 +101,13 @@ pub const Literal = struct {
         var start = from;
         var k: usize = 0;
         while (pos < hay.len) {
+            // A non-ASCII first point cannot match any byte in an ASCII run.
+            // Skip such runs in vectors while KMP has no partial match.
+            if (k == 0 and self.points[0] >= 128 and hay[pos] < 0x80) {
+                pos = nextNonAsciiOrNul(hay, pos, stop_nul) orelse return null;
+                start = pos;
+                if (stop_nul and hay[pos] == 0) return .{ .start = pos, .end = pos };
+            }
             if (stop_nul and hay[pos] == 0) return .{ .start = pos, .end = pos };
             const before = pos;
             const cp = fold(read(hay, &pos));
@@ -112,6 +119,24 @@ pub const Literal = struct {
                     (pos == hay.len or !isWord(hay[pos])))) return .{ .start = start, .end = pos };
                 self.fallback(hay, &start, &k);
             }
+        }
+        return null;
+    }
+
+    fn nextNonAsciiOrNul(hay: []const u8, from: usize, stop_nul: bool) ?usize {
+        const width = 16;
+        const Vector = @Vector(width, u8);
+        const high_bits: Vector = @splat(0x80);
+        const zeroes: Vector = @splat(0);
+        var pos = from;
+        while (hay.len - pos >= width) : (pos += width) {
+            const block: Vector = hay[pos..][0..width].*;
+            var matches = block >= high_bits;
+            if (stop_nul) matches |= block == zeroes;
+            if (@reduce(.Or, matches)) return pos + std.simd.firstTrue(matches).?;
+        }
+        while (pos < hay.len) : (pos += 1) {
+            if (hay[pos] >= 0x80 or (stop_nul and hay[pos] == 0)) return pos;
         }
         return null;
     }
@@ -231,4 +256,32 @@ test "Literal.find preserves overlapping prefixes and byte-based word boundaries
     try std.testing.expectEqual(Literal.Span{ .start = 1, .end = 4 }, equal_bytes.find("!K!", 1, true, false).?);
     try std.testing.expectEqual(Literal.Span{ .start = 0, .end = 0 }, equal_bytes.find("\x00k", 0, false, true).?);
     try std.testing.expectEqual(Literal.Span{ .start = 2, .end = 5 }, equal_bytes.find("\xc3\xa9K!", 1, true, false).?);
+}
+
+test "Literal.find skips ASCII runs without changing UTF-8 byte offsets or sentinels" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const greek = (try Literal.init(a, "κόσμοσ")).?;
+    const prefix = "a long ASCII region before ";
+    const subject = prefix ++ "Κόσμος!";
+    try std.testing.expectEqual(
+        Literal.Span{ .start = prefix.len, .end = prefix.len + "Κόσμος".len },
+        greek.find(subject, 0, false, false).?,
+    );
+    try std.testing.expectEqual(@as(?Literal.Span, null), greek.find("ascii only", 0, false, false));
+    try std.testing.expectEqual(
+        Literal.Span{ .start = 5, .end = 5 },
+        greek.find("ascii\x00Κόσμος", 0, false, true).?,
+    );
+    try std.testing.expectEqual(
+        Literal.Span{ .start = 6, .end = 18 },
+        greek.find("ascii\x00Κόσμος", 0, false, false).?,
+    );
+
+    const sigma = (try Literal.init(a, "σ")).?;
+    try std.testing.expectEqual(Literal.Span{ .start = 1, .end = 3 }, sigma.find("xς!", 0, false, false).?);
+    const e_acute = (try Literal.init(a, "é")).?;
+    try std.testing.expectEqual(Literal.Span{ .start = 1, .end = 3 }, e_acute.find("\xffé", 0, false, false).?);
 }
