@@ -2406,25 +2406,39 @@ fn runBatch(
 /// True when the stdin quiet-mode probe cannot change the search's verdict.
 /// A complete record makes regex anchors stable, but the default binary rule
 /// can still invalidate a match if a NUL occurs in the first probe window.
-fn quietStdinMatchIsSafe(data: []const u8, match_end: usize, opts: Options) bool {
+const QuietStdinSafety = struct {
+    binary_probe_checked: bool = false,
+    binary_probe_text: bool = false,
+    nul_checked: usize = scan.binary_probe_bytes,
+    nul_line_start: ?usize = null,
+};
+
+fn quietStdinMatchIsSafe(data: []const u8, match_end: usize, opts: Options, safety: *QuietStdinSafety) bool {
     const encoding = scan.parseEncoding(opts.encoding) orelse .auto;
     if (scan.bomFor(data, .{ .encoding = encoding }) != null) return false;
     if (opts.binary or opts.binary_files == .binary or opts.null_data) return true;
     if (data.len < scan.binary_probe_bytes) return false;
-    if (scan.binaryMagic(data) != null) return false;
-    if (std.mem.findScalar(u8, data[0..scan.binary_probe_bytes], 0) != null) return false;
+    if (!safety.binary_probe_checked) {
+        safety.binary_probe_text = scan.binaryMagic(data) == null and
+            std.mem.findScalar(u8, data[0..scan.binary_probe_bytes], 0) == null;
+        safety.binary_probe_checked = true;
+    }
+    if (!safety.binary_probe_text) return false;
 
     // A NUL after the probe truncates the record containing it. Earlier
     // complete records remain valid, including while the pipe stays open.
-    if (data.len > scan.binary_probe_bytes) {
-        if (std.mem.findScalarPos(u8, data, scan.binary_probe_bytes, 0)) |nul| {
-            const line_start = if (std.mem.findScalarLast(u8, data[0..nul], '\n')) |nl|
+    // `data` only grows, so each byte after the binary probe needs inspection
+    // once; remember the first NUL's record boundary for later reads.
+    if (safety.nul_line_start == null and safety.nul_checked < data.len) {
+        if (std.mem.findScalarPos(u8, data, safety.nul_checked, 0)) |nul| {
+            safety.nul_line_start = if (std.mem.findScalarLast(u8, data[0..nul], '\n')) |nl|
                 nl + 1
             else
                 0;
-            return match_end <= line_start;
         }
+        safety.nul_checked = data.len;
     }
+    if (safety.nul_line_start) |line_start| return match_end <= line_start;
     return true;
 }
 
@@ -2736,6 +2750,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
         var stdin_read_error: ?[]const u8 = null;
         var quiet_checked: usize = 0;
         var quiet_match_end: ?usize = null;
+        var quiet_safety: QuietStdinSafety = .{};
         // Pre-reserve capacity if stdin is redirected from a file with known size
         if (std.Io.File.stdin().stat(init.io) catch null) |st| {
             if (st.size > 0) stdin_buf.ensureTotalCapacity(gpa, @intCast(st.size)) catch {};
@@ -2759,7 +2774,7 @@ pub fn runSearch(init: std.process.Init, arena: Allocator, args: []const [:0]con
                     quiet_match_end = findCompleteQuietStdinMatch(&searcher, stdin_buf.items, &quiet_checked, separator);
                 }
                 if (quiet_match_end) |match_end| {
-                    if (quietStdinMatchIsSafe(stdin_buf.items, match_end, opts)) return 0;
+                    if (quietStdinMatchIsSafe(stdin_buf.items, match_end, opts, &quiet_safety)) return 0;
                 }
             }
         }
@@ -3396,28 +3411,38 @@ test "quiet stdin excludes the NUL separator from -z matches" {
 
 test "quiet stdin early success respects binary probe, BOM, -z and -m0" {
     var opts: Options = .{ .mode = .quiet };
-    try std.testing.expect(!quietStdinMatchIsSafe("foo\n", 4, opts));
+    var safety: QuietStdinSafety = .{};
+    try std.testing.expect(!quietStdinMatchIsSafe("foo\n", 4, opts, &safety));
 
     opts.binary = true;
-    try std.testing.expect(quietStdinMatchIsSafe("foo\n", 4, opts));
+    try std.testing.expect(quietStdinMatchIsSafe("foo\n", 4, opts, &safety));
     opts.binary = false;
     opts.null_data = true;
-    try std.testing.expect(quietStdinMatchIsSafe("foo\x00", 4, opts));
+    try std.testing.expect(quietStdinMatchIsSafe("foo\x00", 4, opts, &safety));
     opts.null_data = false;
 
-    var probe: [scan.binary_probe_bytes + 1]u8 = undefined;
+    var probe: [scan.binary_probe_bytes + 2]u8 = undefined;
     @memset(&probe, 'x');
     @memcpy(probe[0..4], "foo\n");
-    try std.testing.expect(quietStdinMatchIsSafe(&probe, 4, opts));
+    safety = .{};
+    try std.testing.expect(quietStdinMatchIsSafe(&probe, 4, opts, &safety));
+    try std.testing.expectEqual(probe.len, safety.nul_checked);
     probe[20] = 0;
-    try std.testing.expect(!quietStdinMatchIsSafe(&probe, 4, opts));
+    safety = .{};
+    try std.testing.expect(!quietStdinMatchIsSafe(&probe, 4, opts, &safety));
     probe[20] = 'x';
     probe[scan.binary_probe_bytes] = 0;
-    try std.testing.expect(quietStdinMatchIsSafe(&probe, 4, opts));
+    probe[scan.binary_probe_bytes + 1] = '\n';
+    safety = .{};
+    try std.testing.expect(quietStdinMatchIsSafe(&probe, 4, opts, &safety));
+    try std.testing.expectEqual(@as(?usize, 4), safety.nul_line_start);
+    try std.testing.expect(!quietStdinMatchIsSafe(&probe, probe.len, opts, &safety));
+    try std.testing.expectEqual(probe.len, safety.nul_checked);
 
     probe[0] = 0xff;
     probe[1] = 0xfe;
-    try std.testing.expect(!quietStdinMatchIsSafe(&probe, 4, opts));
+    safety = .{};
+    try std.testing.expect(!quietStdinMatchIsSafe(&probe, 4, opts, &safety));
 
     opts.max_count = 0;
     try std.testing.expect(!quietStdinEarlyProbeAllowed(opts));
