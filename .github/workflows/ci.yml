@@ -7,6 +7,9 @@ on:
     branches: [ main ]
 
 jobs:
+  macos:
+    uses: ./.github/workflows/macos.yml
+
   test-and-oracle:
     name: Build, Unit Tests & Pure Zig Oracle
     runs-on: ubuntu-latest

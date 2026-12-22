@@ -1,0 +1,68 @@
+name: Native macOS
+
+on:
+  workflow_call:
+    inputs:
+      package:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            target: aarch64
+          - runner: macos-15-intel
+            arch: x86_64
+            target: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      ASSET: zigrep-macos-${{ matrix.target }}.tar.gz
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: mlugg/setup-zig@8d6198c65fb0feaa111df26e6b467fea8345e46f
+        with:
+          version: 0.16.0
+      - name: Check the host and install reference tools
+        run: |
+          sw_vers
+          uname -m
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          zig version
+          brew install grep ripgrep
+          echo "$(brew --prefix grep)/libexec/gnubin" >> "$GITHUB_PATH"
+      - name: Run native unit tests
+        run: zig build test --summary all
+      - name: Build release CLI and compare with GNU grep and ripgrep
+        run: |
+          grep --version
+          grep --version | grep -F 'GNU grep'
+          rg --version
+          zig build oracle -Dtarget=${{ matrix.target }}-macos -Doptimize=ReleaseFast -Dstrip=true --summary all
+      - name: Sign locally, package and run the installed binary
+        run: |
+          set -euo pipefail
+          bin=zig-out/bin/zigrep
+          file "$bin"
+          test "$(lipo -archs "$bin")" = "${{ matrix.arch }}"
+          codesign --force --sign - "$bin"
+          codesign --verify --strict "$bin"
+          COPYFILE_DISABLE=1 tar -czf "$ASSET" -C zig-out/bin zigrep
+          bash .github/toolchains/test-macos-install.sh "$ASSET"
+      - name: Upload tested archive
+        if: inputs.package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
