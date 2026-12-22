@@ -2726,6 +2726,20 @@ test "utf16: replace malformed units without merging text or swallowing the next
     }
 }
 
+test "searchBytes: UTF-16 replacement separates literals and counts toward -bo and JSON offsets" {
+    for ([_][]const u8{ "\xff\xfeA\x00\x00\xd8B\x00", "\xfe\xff\x00A\xdc\x00\x00B" }) |raw| {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(std.testing.allocator);
+        const joined = try runBytes(raw, "AB", .lines, false, .{}, &out);
+        try std.testing.expect(!joined.br.matched);
+        _ = try runBytes(raw, "B", .lines, false, .{ .only_matching = true, .byte_offset = true }, &out);
+        try std.testing.expectEqualStrings("4:B\n", out.items);
+        out.clearRetainingCapacity();
+        _ = try runBytes(raw, "B", .lines, false, .{ .json = true }, &out);
+        try std.testing.expect(std.mem.find(u8, out.items, "\"column\":5,\"byte_start\":4,\"byte_end\":5") != null);
+    }
+}
+
 test "searchBytes: UTF-16 without a BOM keeps the first code unit" {
     const gpa = std.testing.allocator;
     const cases = [_]struct {

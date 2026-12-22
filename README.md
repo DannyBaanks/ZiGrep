@@ -331,7 +331,9 @@ rejected. Measured on a 6-core, 12-thread Ryzen 5:
 - **Text handling.** Native `-i` uses Unicode 17 default simple case folding
   for UTF-8 literals and literal regex atoms. For example, `Σ` matches `ς`
   and `ß` matches `ẞ`. Folding neither expands `ß` into `ss` nor normalizes
-  accents. `-S` detects Unicode uppercase letters. Case folding preserves the byte offsets of the searched text. Native character classes, word boundaries and `.` still operate
+  accents. `-S` detects Unicode uppercase letters. Case folding preserves the
+  byte offsets of the searched text. Native character classes, word boundaries
+  and `.` still operate
   on bytes. Use `-P` for Unicode classes such as `\p{L}`. The tables in
   `src/unicode_data.zig` include the Unicode license and can be regenerated
   with `python3 scripts/gen_casefold.py`. UTF-16 LE/BE files with a byte order
