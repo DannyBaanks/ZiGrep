@@ -26,7 +26,7 @@ const std = @import("std");
 ///   `|`   ->   `\|`         literal pipe
 ///   `+`   ->   `\+`         literal plus
 ///   `?`   ->   `\?`         literal question
-///   `*` at the start of a pattern, branch or group is a LITERAL in BRE
+///   `*`, `\+` and `\?` are literal at a pattern, branch or group start.
 ///
 /// Inside `[...]` both dialects agree except for `[[:class:]]`, which is POSIX
 /// and works in both.
@@ -42,12 +42,44 @@ pub fn breToEre(arena: std.mem.Allocator, pattern: []const u8) []const u8 {
     return out.toOwnedSlice(arena) catch pattern;
 }
 
+/// Single-byte ERE equivalent of an unbounded or optional BRE operator.
+fn simpleRepeat(pattern: []const u8, i: usize) ?u8 {
+    if (i >= pattern.len) return null;
+    if (pattern[i] == '*') return '*';
+    if (pattern[i] != '\\' or i + 1 >= pattern.len) return null;
+    return switch (pattern[i + 1]) {
+        '+', '?' => pattern[i + 1],
+        else => null,
+    };
+}
+
 fn breToEreInto(arena: std.mem.Allocator, pattern: []const u8, out: *std.ArrayList(u8)) !void {
     var in_class = false; // inside [...]
     var at_branch_start = true; // start of pattern, or after the BRE operators \( and \|
     var i: usize = 0;
     while (i < pattern.len) : (i += 1) {
         const c = pattern[i];
+        if (!in_class) {
+            if (simpleRepeat(pattern, i)) |first| {
+                if (first != '*') i += 1;
+                var op = first;
+                if (at_branch_start) {
+                    // Without a preceding atom, the first operator is literal.
+                    try out.append(arena, '\\');
+                } else {
+                    // Repeating the same operator is idempotent. Combining
+                    // any two distinct ones permits zero or more copies.
+                    // In particular, BRE a\+\? must not become lazy ERE a+?.
+                    while (simpleRepeat(pattern, i + 1)) |next| {
+                        if (next != op) op = '*';
+                        i += if (next == '*') @as(usize, 1) else 2;
+                    }
+                }
+                try out.append(arena, op);
+                at_branch_start = false;
+                continue;
+            }
+        }
         if (c == '\\' and in_class) {
             // POSIX: inside a bracket expression a backslash is a literal
             // byte (`[\]` is the class {\}). ZiGrep's ERE reads `\` as an
@@ -59,7 +91,7 @@ fn breToEreInto(arena: std.mem.Allocator, pattern: []const u8, out: *std.ArrayLi
         if (c == '\\' and i + 1 < pattern.len) {
             const e = pattern[i + 1];
             switch (e) {
-                '(', ')', '{', '}', '|', '+', '?' => {
+                '(', ')', '{', '}', '|' => {
                     // In BRE these are the OPERATORS, so they lose the escape.
                     try out.append(arena, e);
                 },
@@ -180,19 +212,6 @@ fn breToEreInto(arena: std.mem.Allocator, pattern: []const u8, out: *std.ArrayLi
                 try out.appendSlice(arena, "\\?");
                 at_branch_start = false;
             },
-            '*' => {
-                // A leading `*` is a literal star in BRE (POSIX), and ERE
-                // rejects "nothing to repeat".
-                if (at_branch_start) {
-                    try out.appendSlice(arena, "\\*");
-                } else {
-                    try out.append(arena, c);
-                    // GNU BRE accepts repeated stars as one operator;
-                    // the ERE parser rejects adjacent repetition operators.
-                    while (i + 1 < pattern.len and pattern[i + 1] == '*') : (i += 1) {}
-                }
-                at_branch_start = false;
-            },
             else => {
                 try out.append(arena, c);
                 at_branch_start = false;
@@ -231,6 +250,14 @@ test "breToEre: the inverted escapes" {
         .{ "a***b", "a*b" },
         .{ "a\\***", "a\\**" },
         .{ "**", "\\**" },
+        .{ "a\\+*", "a*" },
+        .{ "a\\?\\+", "a*" },
+        .{ "a\\+\\?", "a*" },
+        .{ "a\\+\\+", "a+" },
+        .{ "a\\?\\?", "a?" },
+        .{ "^\\+*", "^\\+*" },
+        .{ "\\(\\?\\|\\+\\)", "(\\?|\\+)" },
+        .{ "a*\\+\\?b", "a*b" },
     };
     for (cases) |c| {
         var arena = std.heap.ArenaAllocator.init(a);
