@@ -8,6 +8,7 @@ pub fn build(b: *std.Build) void {
         .name = "zgrep",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
+            .strip = b.option(bool, "strip", "Strip debug information and symbols from the CLI"),
             .target = target,
             .optimize = optimize,
         }),
