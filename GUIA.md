@@ -795,6 +795,12 @@ zgrep --heading -e pat a.txt b.txt     # ruta como cabecera
 zgrep --stop-on-nonmatch pat sorted.txt
 ```
 
+En archivos UTF-16, `-b` y `--json` cuentan los bytes del texto convertido a
+UTF-8, sin la marca de orden de bytes (BOM). Por ejemplo, en `α X` la `X`
+empieza en el byte 3. Las secuencias UTF-16 dañadas se sustituyen por `�`
+para que el buscador conserve la separación entre los caracteres vecinos.
+Con `--encoding=none -a` puedes buscar directamente en los bytes del archivo.
+
 **`\b` era la razón principal de echar de menos PCRE2**, y se resolvió en el
 motor propio: es una aserción de ancho cero como `^` y `$`, resuelta en el cierre
 del NFA con el contexto del byte anterior y del siguiente. Verificado contra

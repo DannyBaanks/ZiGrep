@@ -16,7 +16,7 @@ JSON output designed for programmatic consumers such as coding agents.
   Correctness is checked in CI against GNU grep and ripgrep. The benchmarks below
   are Linux-only and make no claim about Windows performance.
 
-The latest release is `v0.3.3`. The `main` branch is `0.6.0-dev`.
+The latest release is `v0.3.3`. This development build is `0.6.1-dev`.
 
 ```sh
 zigrep "Searcher" src/                  # literal search over a tree
@@ -331,12 +331,14 @@ rejected. Measured on a 6-core, 12-thread Ryzen 5:
 - **Text handling.** Native `-i` uses Unicode 17 default simple case folding
   for UTF-8 literals and literal regex atoms. For example, `Σ` matches `ς`
   and `ß` matches `ẞ`. Folding neither expands `ß` into `ss` nor normalizes
-  accents. `-S` detects Unicode uppercase letters. Original byte offsets are
-  preserved. Native character classes, word boundaries and `.` still operate
+  accents. `-S` detects Unicode uppercase letters. Case folding preserves the byte offsets of the searched text. Native character classes, word boundaries and `.` still operate
   on bytes. Use `-P` for Unicode classes such as `\p{L}`. The tables in
   `src/unicode_data.zig` include the Unicode license and can be regenerated
   with `python3 scripts/gen_casefold.py`. UTF-16 LE/BE files with a byte order
-  mark are decoded, and `--encoding` overrides detection.
+  mark are decoded to UTF-8. Malformed UTF-16 sequences become `U+FFFD`
+  so text on either side cannot form a spurious match. For UTF-16 input,
+  `-b` and JSON offsets refer to the decoded UTF-8 bytes, excluding the BOM.
+  Use `--encoding=none` to disable decoding.
 - **I/O.** Workers reuse 256 KB buffers and memory-map only files above 256 KB.
   `--io-engine=auto` makes the first read of a probed file a
   `preadv2(RWF_NOWAIT)` probe and switches to `io_uring` when the tree is not in

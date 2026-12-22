@@ -192,11 +192,24 @@ pub fn decodeUtf16ToUtf8(gpa: Allocator, raw: []const u8, is_le: bool) Allocator
             try out.append(gpa, @intCast(codepoint));
         } else {
             var buf: [4]u8 = undefined;
-            const len = std.unicode.utf8Encode(codepoint, &buf) catch 0;
-            if (len > 0) try out.appendSlice(gpa, buf[0..len]);
+            // Dropping an unpaired surrogate would make text on its two
+            // sides adjacent and could manufacture a literal match.
+            const len = std.unicode.utf8Encode(codepoint, &buf) catch {
+                try out.appendSlice(gpa, &std.unicode.replacement_character_utf8);
+                // A high surrogate and just one byte left at EOF form a
+                // single truncated pair, as in ripgrep's UTF-16 decoder.
+                if (std.unicode.utf16IsHighSurrogate(u) and raw.len - i == 3) {
+                    i = raw.len;
+                    break;
+                }
+                i += 2;
+                continue;
+            };
+            try out.appendSlice(gpa, buf[0..len]);
         }
         i += 2;
     }
+    if (i < raw.len) try out.appendSlice(gpa, &std.unicode.replacement_character_utf8);
     return out.toOwnedSlice(gpa);
 }
 
@@ -2693,6 +2706,24 @@ test "utf16: BOM detection and LE decoding" {
     const decoded = try decodeUtf16ToUtf8(std.testing.allocator, &utf16_sample, true);
     defer std.testing.allocator.free(decoded);
     try std.testing.expectEqualStrings("Hello\n", decoded);
+}
+
+test "utf16: replace malformed units without merging text or swallowing the next pair" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { raw: []const u8, le: bool, expected: []const u8 }{
+        .{ .raw = "A\x00\x00\xd8B\x00", .le = true, .expected = "A�B" },
+        .{ .raw = "\x00A\xdc\x00\x00B", .le = false, .expected = "A�B" },
+        .{ .raw = "\x00\xd8\x01\xd8\x00\xdc", .le = true, .expected = "�𐐀" },
+        .{ .raw = "\xd8\x00", .le = false, .expected = "�" },
+        .{ .raw = "\xd8\x00\xdc", .le = false, .expected = "�" },
+        .{ .raw = "\x00\xdcX", .le = true, .expected = "��" },
+        .{ .raw = "\xff\xfeX", .le = true, .expected = "�" },
+    };
+    for (cases) |case| {
+        const decoded = try decodeUtf16ToUtf8(gpa, case.raw, case.le);
+        defer gpa.free(decoded);
+        try std.testing.expectEqualStrings(case.expected, decoded);
+    }
 }
 
 test "searchBytes: UTF-16 without a BOM keeps the first code unit" {
