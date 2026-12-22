@@ -26,25 +26,21 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
-      HOMEBREW_NO_AUTO_UPDATE: "1"
       ASSET: zigrep-macos-${{ matrix.target }}.tar.gz
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: mlugg/setup-zig@8d6198c65fb0feaa111df26e6b467fea8345e46f
         with:
           version: 0.16.0
-      - name: Check the host and install reference tools
+      - name: Check native architecture and run unit tests
         run: |
           sw_vers
           uname -m
           test "$(uname -m)" = "${{ matrix.arch }}"
           zig version
-          for formula in grep ripgrep; do
-            brew list --versions "$formula" || brew install "$formula"
-          done
-          echo "$(brew --prefix grep)/libexec/gnubin" >> "$GITHUB_PATH"
-      - name: Run native unit tests
-        run: zig build test --summary all
+          zig build test --summary all
+      - name: Install GNU grep and ripgrep
+        run: bash .github/toolchains/install-macos-oracles.sh
       - name: Build release CLI and compare with GNU grep and ripgrep
         run: |
           grep --version
