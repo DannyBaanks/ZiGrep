@@ -24,9 +24,11 @@ case "$ARCH" in
         ;;
 esac
 
-if [ "$OS" != "linux" ]; then
-    echo "⚠️ Notice: ZiGrep is ultra-optimized for Linux direct kernel syscalls (getdents64)."
-fi
+case "$OS" in
+    linux) PLATFORM=linux ;;
+    darwin) PLATFORM=macos ;;
+    *) echo "Unsupported operating system: $OS" >&2; exit 1 ;;
+esac
 
 # 2. Determine installation target
 if [ "$(id -u)" -eq 0 ]; then
@@ -43,7 +45,7 @@ cleanup() {
 trap cleanup EXIT
 
 # 3. Download Release Asset or Build from Source
-TAR_NAME="zigrep-linux-${TARGET_ARCH}.tar.gz"
+TAR_NAME="zigrep-${PLATFORM}-${TARGET_ARCH}.tar.gz"
 DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${TAR_NAME}"
 
 INSTALLED=0
@@ -70,9 +72,8 @@ if [ "$INSTALLED" -eq 0 ]; then
     if command -v zig >/dev/null 2>&1; then
         echo "⚙️  Precompiled asset not found or offline. Building from source with Zig..."
         git clone --depth 1 "https://github.com/${REPO}.git" "$TMP_DIR/repo" >/dev/null 2>&1
-        (cd "$TMP_DIR/repo" && zig build cli -Doptimize=ReleaseFast >/dev/null 2>&1)
+        (cd "$TMP_DIR/repo" && zig build cli -Doptimize=ReleaseFast -Dstrip=true >/dev/null 2>&1)
         install -m 755 "$TMP_DIR/repo/zig-out/bin/zigrep" "$INSTALL_DIR/zigrep"
-        strip "$INSTALL_DIR/zigrep" 2>/dev/null || true
         INSTALLED=1
     else
         echo "❌ Failed to download $TAR_NAME and Zig compiler is not installed."

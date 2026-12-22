@@ -10,6 +10,11 @@ permissions:
   contents: read
 
 jobs:
+  build-macos:
+    uses: ./.github/workflows/macos.yml
+    with:
+      package: true
+
   build-linux:
     name: Build Linux binaries
     runs-on: ubuntu-latest
@@ -113,7 +118,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-windows, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -127,7 +132,7 @@ jobs:
       - name: Generate Checksums
         run: |
           cd dist
-          sha256sum zigrep-linux-x86_64.tar.gz zigrep-linux-aarch64.tar.gz zigrep-windows-x86_64.zip > SHA256SUMS.txt
+          sha256sum zigrep-linux-x86_64.tar.gz zigrep-linux-aarch64.tar.gz zigrep-windows-x86_64.zip zigrep-macos-aarch64.tar.gz zigrep-macos-x86_64.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -137,5 +142,7 @@ jobs:
             dist/zigrep-linux-x86_64.tar.gz
             dist/zigrep-linux-aarch64.tar.gz
             dist/zigrep-windows-x86_64.zip
+            dist/zigrep-macos-aarch64.tar.gz
+            dist/zigrep-macos-x86_64.tar.gz
             dist/SHA256SUMS.txt
           generate_release_notes: true
