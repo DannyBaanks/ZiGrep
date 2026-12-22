@@ -187,6 +187,9 @@ fn breToEreInto(arena: std.mem.Allocator, pattern: []const u8, out: *std.ArrayLi
                     try out.appendSlice(arena, "\\*");
                 } else {
                     try out.append(arena, c);
+                    // GNU BRE accepts repeated stars as one operator;
+                    // the ERE parser rejects adjacent repetition operators.
+                    while (i + 1 < pattern.len and pattern[i + 1] == '*') : (i += 1) {}
                 }
                 at_branch_start = false;
             },
@@ -224,6 +227,10 @@ test "breToEre: the inverted escapes" {
         .{ "a+b", "a\\+b" },
         .{ "a?b", "a\\?b" },
         .{ "a*", "a*" },
+        .{ "a**", "a*" },
+        .{ "a***b", "a*b" },
+        .{ "a\\***", "a\\**" },
+        .{ "**", "\\**" },
     };
     for (cases) |c| {
         var arena = std.heap.ArenaAllocator.init(a);
