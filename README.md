@@ -5,18 +5,20 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 ZiGrep (`zigrep`, also installed as `zgrep`) is a grep-compatible search tool
-written in Zig 0.16. The default build has no libc dependency. It supports literal and regular
+written in Zig 0.16. The default Linux build has no libc dependency. It supports literal and regular
 expression search, GNU grep and ripgrep option compatibility, and a structured
 JSON output designed for programmatic consumers such as coding agents.
 
 - **Linux:** directory traversal uses `getdents64` directly, work is spread over
   a lock-free work-stealing thread pool, and `io_uring` is available as an I/O
   engine.
-- **Windows:** a native build using Zig's I/O layer. WSL is not required.
-  Correctness is checked in CI against GNU grep and ripgrep. The benchmarks below
-  are Linux-only and make no claim about Windows performance.
+- **macOS** has separate native builds for Apple Silicon and Intel.
+- **Windows** uses Zig's native I/O layer and runs without WSL.
 
-**[Download v0.6.1](https://github.com/DannyBaanks/ZiGrep/releases/tag/v0.6.1)** · [Changes since v0.3.3](https://github.com/DannyBaanks/ZiGrep/compare/v0.3.3...v0.6.1) · [Guía en español](GUIA.md)
+CI compares ZiGrep with GNU grep and ripgrep. The benchmarks below were
+measured on Linux only.
+
+**[Download v0.7.0](https://github.com/DannyBaanks/ZiGrep/releases/tag/v0.7.0)** · [Changes since v0.6.1](https://github.com/DannyBaanks/ZiGrep/compare/v0.6.1...v0.7.0) · [Guía en español](GUIA.md)
 
 ```sh
 zigrep "Searcher" src/                  # literal search over a tree
@@ -26,9 +28,16 @@ zigrep --sort "pattern" .               # deterministic, GNU grep traversal orde
 zigrep --json "pattern" src/            # JSONL events (schema zgrep/1)
 ```
 
+## New in v0.7.0
+
+[Install on macOS](#linux-and-macos) with the same script as Linux. The installer
+now selects a native Mach-O binary for each Mac architecture. The release
+workflow tests the installed CLI on both platforms, including searches in
+Unicode paths and directories with spaces.
+
 ## Upgrading from v0.3.3
 
-| Feature | v0.3.3 | v0.6.1 |
+| Feature | v0.3.3 | v0.7.0 |
 |---|---|---|
 | Case-insensitive search | ASCII and Latin-1 literals | Unicode 17 simple folding for literals and literal regex atoms. Smart case (`-S`) recognizes Unicode capitals. |
 | File selection | `--include`, `--exclude`, `--exclude-from` | Adds `-g` and `--glob`. The last matching file rule wins across these options. |
@@ -50,17 +59,30 @@ Each search root is evaluated separately. With no path, ZiGrep reads stdin.
 
 ## Installation
 
-### Linux
+### Linux and macOS
 
 ```sh
-curl -sSfL https://raw.githubusercontent.com/DannyBaanks/ZiGrep/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/DannyBaanks/ZiGrep/v0.7.0/install.sh -o install.sh
+bash install.sh
+"$HOME/.local/bin/zigrep" --version
 ```
 
-The script detects the architecture (`x86_64` or `aarch64`) and downloads a
-static, stripped binary. It then links `zigrep` and `zgrep` into `~/.local/bin`,
-or into `/usr/local/bin` when run as root. If the download is not possible, it
-clones the repository and builds from source with Zig 0.16.0. CI does not cover
-macOS.
+The script downloads the latest binary for the system reported by `uname`.
+It installs `zigrep` and a `zgrep` symlink in `~/.local/bin` or, when run as
+root, in `/usr/local/bin`. If the download fails and Zig is available, the
+script builds from source. To pin a release, use the archives below.
+
+On macOS, use a native terminal. An Apple Silicon Mac running a shell under
+Rosetta can report `x86_64` and select the Intel download. If your shell
+cannot find the command, add `export PATH="$HOME/.local/bin:$PATH"` to your
+shell profile. The macOS binaries use ad hoc signatures and have no Apple
+notarization. To verify a downloaded archive, place it alongside
+`SHA256SUMS.txt` and run the following command for Apple Silicon. Replace
+`aarch64` with `x86_64` on Intel.
+
+```sh
+awk '$2 == "zigrep-macos-aarch64.tar.gz"' SHA256SUMS.txt | shasum -a 256 -c -
+```
 
 ### Windows
 
@@ -79,11 +101,11 @@ irm https://raw.githubusercontent.com/DannyBaanks/ZiGrep/main/install.ps1 | iex
   x86_64 CPU.
 
 The installer defaults to the latest release. To pin both the script and the
-binary to v0.6.1, pass the version explicitly.
+binary to v0.7.0, pass the version explicitly.
 
 ```powershell
-irm https://raw.githubusercontent.com/DannyBaanks/ZiGrep/v0.6.1/install.ps1 -OutFile install.ps1
-.\install.ps1 -Version 0.6.1
+irm https://raw.githubusercontent.com/DannyBaanks/ZiGrep/v0.7.0/install.ps1 -OutFile install.ps1
+.\install.ps1 -Version 0.7.0
 zigrep --version
 ```
 
@@ -91,13 +113,15 @@ zigrep --version
 
 | Artifact | Platform |
 |---|---|
-| [`zigrep-linux-x86_64.tar.gz`](https://github.com/DannyBaanks/ZiGrep/releases/download/v0.6.1/zigrep-linux-x86_64.tar.gz) | Linux x86_64 (static, stripped) |
-| [`zigrep-linux-aarch64.tar.gz`](https://github.com/DannyBaanks/ZiGrep/releases/download/v0.6.1/zigrep-linux-aarch64.tar.gz) | Linux ARM64 (static, stripped) |
-| [`zigrep-windows-x86_64.zip`](https://github.com/DannyBaanks/ZiGrep/releases/download/v0.6.1/zigrep-windows-x86_64.zip) | Windows x86_64 (`zigrep.exe`, `zgrep.exe`, `install.ps1`) |
-| [`SHA256SUMS.txt`](https://github.com/DannyBaanks/ZiGrep/releases/download/v0.6.1/SHA256SUMS.txt) | Checksums for the three archives |
+| [`zigrep-linux-x86_64.tar.gz`](https://github.com/DannyBaanks/ZiGrep/releases/download/v0.7.0/zigrep-linux-x86_64.tar.gz) | Linux x86_64 (static, stripped) |
+| [`zigrep-linux-aarch64.tar.gz`](https://github.com/DannyBaanks/ZiGrep/releases/download/v0.7.0/zigrep-linux-aarch64.tar.gz) | Linux ARM64 (static, stripped) |
+| [`zigrep-macos-aarch64.tar.gz`](https://github.com/DannyBaanks/ZiGrep/releases/download/v0.7.0/zigrep-macos-aarch64.tar.gz) | macOS Apple Silicon |
+| [`zigrep-macos-x86_64.tar.gz`](https://github.com/DannyBaanks/ZiGrep/releases/download/v0.7.0/zigrep-macos-x86_64.tar.gz) | macOS Intel |
+| [`zigrep-windows-x86_64.zip`](https://github.com/DannyBaanks/ZiGrep/releases/download/v0.7.0/zigrep-windows-x86_64.zip) | Windows x86_64 (`zigrep.exe`, `zgrep.exe`, `install.ps1`) |
+| [`SHA256SUMS.txt`](https://github.com/DannyBaanks/ZiGrep/releases/download/v0.7.0/SHA256SUMS.txt) | Checksums for all five archives |
 
 Run `zigrep --version` to check the installation. The expected output is
-`zgrep 0.6.1`. On Linux, verify a downloaded archive before extracting it.
+`zgrep 0.7.0`. On Linux, verify a downloaded archive before extracting it.
 For example, with the x86_64 archive and checksum file in the same directory, run
 `sha256sum --check --ignore-missing SHA256SUMS.txt` and look for
 `zigrep-linux-x86_64.tar.gz: OK`.
@@ -273,8 +297,8 @@ The contracts, and what each option was measured to save or cost, are in
 
 ## Performance
 
-The measurements below are historical. They predate v0.6.1 and do not
-measure the performance change from v0.3.3 to v0.6.1.
+The measurements below are historical. They predate v0.7.0 and do not
+measure the performance change from v0.3.3 to v0.7.0.
 
 These benchmarks were run on Linux x86_64 (Ubuntu 24.04, 12 hardware threads,
 NVMe). The timed builds included the `spinLoopHint`, zero-allocation path, 256 KB
@@ -390,12 +414,14 @@ rejected. Measured on a 6-core, 12-thread Ryzen 5:
 
 ## Verification
 
-Each commit runs CI on Linux and on native Windows:
+Pull requests to `main` and pushes to `main` run CI on Linux, Windows and
+macOS (Apple Silicon and Intel). The checks include
 
 - unit tests;
 - the differential oracle against GNU grep and ripgrep. A case that GNU grep
   cannot express runs only against ripgrep, and is marked as such rather than
   skipped;
+- on macOS, architecture, signature and local installation checks using the release archive,
 - on Windows, smoke tests on Unicode paths, paths containing spaces, the
   small-tree path and `.gitignore` filtering;
 - on Linux, one differential per structured-output contract (batch, provenance,

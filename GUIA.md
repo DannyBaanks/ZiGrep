@@ -3,11 +3,31 @@
 Guía operativa para una persona o agente que usa `zigrep` a mano. El detalle técnico y
 la evidencia están en `README.md` y `evidence/REPORT.md`.
 
-## ZiGrep 0.6.1
+## ZiGrep 0.7.0
 
-[Descargar la versión 0.6.1](https://github.com/DannyBaanks/ZiGrep/releases/tag/v0.6.1) · [Cambios desde la 0.3.3](https://github.com/DannyBaanks/ZiGrep/compare/v0.3.3...v0.6.1)
+[Descargar la versión 0.7.0](https://github.com/DannyBaanks/ZiGrep/releases/tag/v0.7.0) · [Cambios desde la 0.6.1](https://github.com/DannyBaanks/ZiGrep/compare/v0.6.1...v0.7.0)
 
-Comprueba la instalación con `zigrep --version`. Debe mostrar `zgrep 0.6.1`.
+Comprueba la instalación con `zigrep --version`. Debe mostrar `zgrep 0.7.0`.
+### Instalación en macOS
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/DannyBaanks/ZiGrep/v0.7.0/install.sh -o install.sh
+bash install.sh
+"$HOME/.local/bin/zigrep" --version
+```
+
+Ejecuta el instalador en una terminal nativa. Selecciona el paquete de la
+última versión según `uname -m`. Si indica `arm64`, descarga el de Apple
+Silicon (`aarch64`). Si indica `x86_64`, descarga el de Intel. En Apple
+Silicon una terminal abierta con Rosetta puede indicar `x86_64`.
+
+Los binarios tienen firma ad hoc y carecen de notarización de Apple.
+Para comprobar una descarga manual, consulta los [paquetes y sus sumas
+SHA-256](README.md#release-artifacts). Si tu terminal no encuentra el comando,
+añade `export PATH="$HOME/.local/bin:$PATH"` a tu perfil de shell.
+
+### Cambios para usuarios de la 0.3.3
+
 Si vienes de la 0.3.3, revisa sobre todo el orden de los filtros. La última
 regla de archivo que coincida decide. Coloca al final las excepciones.
 
@@ -63,9 +83,9 @@ el instalador descarga la última versión publicada. Verifica el SHA-256 del
 ZIP y detiene la instalación si el valor difiere del publicado.
 
 ```powershell
-irm https://raw.githubusercontent.com/DannyBaanks/ZiGrep/v0.6.1/install.ps1 -OutFile install.ps1
+irm https://raw.githubusercontent.com/DannyBaanks/ZiGrep/v0.7.0/install.ps1 -OutFile install.ps1
 Get-Content .\install.ps1
-.\install.ps1 -Version 0.6.1
+.\install.ps1 -Version 0.7.0
 zigrep --version
 ```
 
