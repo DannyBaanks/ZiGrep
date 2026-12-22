@@ -678,7 +678,7 @@ pub const Searcher = struct {
             const m = dfa.nextMatchMulti(hay, start, hay.len) orelse return null;
             return m.start;
         }
-                return dfa.firstMatchingLine(hay, start, hay.len, self.crlf);
+        return dfa.firstMatchingLine(hay, start, hay.len, self.crlf);
     }
 
     fn findBmh(self: *const Searcher, hay: []const u8, start: usize) ?usize {
@@ -1327,6 +1327,10 @@ test "fixed multi-pattern -i spans: Unicode widths, overlap, and byte -w edges" 
         .{ .patterns = &.{ "k", "kk" }, .hay = "KK!kK", .word = false },
         // The pattern-side spelling is wider than its ASCII equivalents.
         .{ .patterns = &.{ "K", "ſ", "s" }, .hay = "k!S!K!ſ", .word = false },
+        // `-e` alternatives with `-F -i -o`: preserve byte spans for the
+        // Kelvin sign, long s, and all sigma forms; dotted/dotless I remain
+        // distinct under default Unicode simple folding.
+        .{ .patterns = &.{ "k", "s", "σ", "i" }, .hay = "xKy 2ſ3 Σςσ 4I5i İı", .word = false },
         // Native -w boundaries are intentionally byte-based. The continuation
         // bytes beside these folded letters therefore delimit a word.
         .{ .patterns = &.{ "k", "s" }, .hay = "xK! !KK! !kKs! !aK! !Ka!", .word = true },
@@ -1766,7 +1770,7 @@ test "build: alternation prefilter gives the same lines as the plain DFA" {
     const rnd = prng.random();
     const words = [_][]const u8{ "webgpu", "wgpu", "dawn", "foo", "bar", "baz", "qux", "ab", "abc" };
     const pats = [_][]const []const u8{
-        &.{"webgpu|wgpu|dawn"}, &.{ "foo", "bar" }, &.{"fo+|ba[rz]"}, &.{ "ab", "abc", "qux" },
+        &.{"webgpu|wgpu|dawn"}, &.{ "foo", "bar" }, &.{"fo+|ba[rz]"},     &.{ "ab", "abc", "qux" },
         &.{"(foo|bar)baz"},     &.{"^foo|bar$"},    &.{ "wgpu", "da.n" }, &.{"foo\\b|\\bbar"},
     };
     const flag_sets = [_]BuildOptions{ .{}, .{ .word = true }, .{ .line = true }, .{ .icase = true }, .{ .icase = true, .word = true }, .{ .fixed = true }, .{ .fixed = true, .icase = true } };
