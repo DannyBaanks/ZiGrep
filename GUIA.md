@@ -3,7 +3,26 @@
 Guía operativa para una persona o agente que usa `zigrep` a mano. El detalle técnico y
 la evidencia están en `README.md` y `evidence/REPORT.md`.
 
-## Release 0.3.3 (verificada en Windows nativo)
+## ZiGrep 0.6.1
+
+[Descargar la versión 0.6.1](https://github.com/DannyBaanks/ZiGrep/releases/tag/v0.6.1) · [Cambios desde la 0.3.3](https://github.com/DannyBaanks/ZiGrep/compare/v0.3.3...v0.6.1)
+
+Comprueba la instalación con `zigrep --version`. Debe mostrar `zgrep 0.6.1`.
+Si vienes de la 0.3.3, revisa sobre todo el orden de los filtros. La última
+regla de archivo que coincida decide. Coloca al final las excepciones.
+
+```sh
+zigrep -n -g '*.zig' -g '!vendor/' 'TODO' .
+printf 'Σ σ ς\n' | zigrep -Fio 'σ'
+```
+
+La segunda búsqueda encuentra las tres formas de sigma. El motor nativo usa
+Unicode 17 para las búsquedas literales sin distinguir mayúsculas y conserva
+los offsets del texto buscado. Para usar anticipaciones, retrospecciones y
+referencias a capturas con `-P`, sigue las [instrucciones de compilación con
+PCRE2](README.md#optional-pcre2-support). Los binarios publicados usan el motor nativo.
+
+## Historial de la versión 0.3.3 en Windows
 
 La 0.3.3 es la **0.3.2 + los cinco bugs** que salieron al re-auditar en
 Windows nativo los 66 commits nuevos de upstream (§4u). Tres son del motor
@@ -38,25 +57,16 @@ AVX-512), sobre el commit tageado `05f126b`:
 
 ## El comando de Windows
 
-**Instalar (una sola vez, sin permisos de administrador):**
+Para fijar la versión en Windows, descarga y revisa el instalador antes de
+ejecutarlo. El parámetro `-Version` selecciona el paquete. Si lo omites,
+el instalador descarga la última versión publicada. Verifica el SHA-256 del
+ZIP y detiene la instalación si el valor difiere del publicado.
 
 ```powershell
-irm https://raw.githubusercontent.com/DannyBaanks/ZiGrep/v0.3.3/install.ps1 | iex
-```
-
-> La URL con `main` (`.../main/install.ps1`) empieza a funcionar cuando el
-> PR #1 se mergee. Hasta entonces usa la del **tag**, que es la verificada
-> (esta guia se escribio ejecutando exactamente esa linea).
-
-**Regla de oro:** no ejecutes `irm ... | iex` sobre un texto que no hayas
-leído antes. El instalador verifica el SHA-256 del `.zip` descargado contra el
-`SHA256SUMS.txt` publicado en la release y **aborta sin instalar nada** si no
-coincide. Si prefieres revisarlo antes, descárgalo y léelo:
-
-```powershell
-irm https://raw.githubusercontent.com/DannyBaanks/ZiGrep/v0.3.3/install.ps1 -OutFile install.ps1
-Get-Content install.ps1
-.\install.ps1
+irm https://raw.githubusercontent.com/DannyBaanks/ZiGrep/v0.6.1/install.ps1 -OutFile install.ps1
+Get-Content .\install.ps1
+.\install.ps1 -Version 0.6.1
+zigrep --version
 ```
 
 **Usarlo (después de reiniciar la terminal):**
@@ -438,7 +448,7 @@ zigrep --exclude-dir=build,dist,temp "patrón" /ruta/al/repo
 
 ### Filtrar rutas desde la terminal
 
-En 0.6.0-dev, usa `-g` o `--glob` para elegir archivos por nombre o por ruta.
+Usa `-g` o `--glob` para elegir archivos por nombre o por ruta.
 Protege el patrón con comillas simples para que el shell lo pase intacto.
 
 ```bash
@@ -794,6 +804,12 @@ zgrep '\bcat\b' fichero.txt            # frontera de palabra (\b y \B)
 zgrep --heading -e pat a.txt b.txt     # ruta como cabecera
 zgrep --stop-on-nonmatch pat sorted.txt
 ```
+
+En archivos UTF-16, `-b` y `--json` cuentan los bytes del texto convertido a
+UTF-8, sin la marca de orden de bytes (BOM). Por ejemplo, en `α X` la `X`
+empieza en el byte 3. Las secuencias UTF-16 dañadas se sustituyen por `�`
+para que el buscador conserve la separación entre los caracteres vecinos.
+Con `--encoding=none -a` puedes buscar directamente en los bytes del archivo.
 
 **`\b` era la razón principal de echar de menos PCRE2**, y se resolvió en el
 motor propio: es una aserción de ancho cero como `^` y `$`, resuelta en el cierre

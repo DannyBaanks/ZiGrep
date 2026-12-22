@@ -39,9 +39,11 @@ jobs:
       - name: Build ${{ matrix.target }} (ReleaseFast, static)
         run: |
           mkdir -p dist/${{ matrix.dir }}
-          zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseFast
+          zig build cli -Dtarget=${{ matrix.target }} -Doptimize=ReleaseFast -Dstrip=true
           cp zig-out/bin/zigrep dist/${{ matrix.dir }}/zigrep
-          strip dist/${{ matrix.dir }}/zigrep 2>/dev/null || true
+          if [[ "${{ matrix.dir }}" == x86_64 && "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$(zig-out/bin/zigrep --version)" = "zgrep ${GITHUB_REF_NAME#v}"
+          fi
           tar -czf dist/${{ matrix.asset }} -C dist/${{ matrix.dir }} zigrep
 
       - name: Upload asset
@@ -81,13 +83,17 @@ jobs:
         #
         # x86_64-windows is the baseline x86_64 target (SSE2), so the
         # release runs on every x86_64 Windows machine.
-        run: zig build -Dtarget=x86_64-windows -Doptimize=ReleaseFast
+        run: zig build cli -Dtarget=x86_64-windows -Doptimize=ReleaseFast
 
       - name: Verify the binary runs
         shell: pwsh
         run: |
-          & .\zig-out\bin\zigrep.exe --version
+          $version = & .\zig-out\bin\zigrep.exe --version
           if ($LASTEXITCODE -ne 0) { throw "zigrep.exe --version failed with $LASTEXITCODE" }
+          Write-Host $version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $version -ne "zgrep $($env:GITHUB_REF_NAME -replace '^v', '')") {
+            throw "Version mismatch for $env:GITHUB_REF_NAME"
+          }
 
       - name: Package the Windows executables
         shell: pwsh

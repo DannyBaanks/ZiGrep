@@ -36,7 +36,7 @@ const Algo = search.Algo;
 const Mode = scan.Mode;
 const Allocator = std.mem.Allocator;
 
-const version = "0.6.0-dev";
+const version = "0.6.1";
 
 /// Size budget for the zero-thread micro-tree fast path: a tree whose regular
 /// files add up to less than this is scanned on the calling thread, with no
@@ -156,7 +156,7 @@ const usage =
     \\      --max-depth=N  limit descent to N levels (0 skips directory operands)
     \\      --max-filesize=N[KMGT]
     \\                    skip files larger than N (rg)
-    \\  -b, --byte-offset print the byte offset of each match in the file
+    \\  -b, --byte-offset print byte offsets in the searched text (UTF-8 after UTF-16 decoding)
     \\      --crlf        treat CRLF as the line terminator, not just \n
     \\  -z, --null-data  NUL separates records instead of \n (grep -z)
     \\  -U, --multiline   a match may span newlines (rg)

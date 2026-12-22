@@ -1157,6 +1157,21 @@ test "globMatch: rg-style globs (braces, **, classes, escapes)" {
     try T.expect(matchPattern("a.ts", "*.ts"));
 }
 
+test "globMatch: escaped wildcard characters stay literal in relative paths" {
+    const T = std.testing;
+
+    // `rg -g 'src/f?lter.zig'` selects src/filter.zig, while the escaped
+    // question mark names a literal '?' and must not select it.
+    try T.expect(globMatch("src/filter.zig", "src/f?lter.zig"));
+    try T.expect(!globMatch("src/filter.zig", "src/f\\?lter.zig"));
+    try T.expect(globMatch("src/pkg/filter?.zig", "src/**/filter\\?.zig"));
+    try T.expect(!globMatch("src/pkg/filter1.zig", "src/**/filter\\?.zig"));
+
+    // Escaped '*' remains literal after a globstar route prefix too.
+    try T.expect(globMatch("src/pkg/filter*.zig", "src/**/filter\\*.zig"));
+    try T.expect(!globMatch("src/pkg/filterx.zig", "src/**/filter\\*.zig"));
+}
+
 test "glob: pathological multi-star patterns stay polynomial" {
     const T = std.testing;
     // `*a*a*a*a*a*a*b` against a 60-char name took ~3.6 s per name with the

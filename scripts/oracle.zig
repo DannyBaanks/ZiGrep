@@ -364,6 +364,12 @@ const stable_cases = [_]StableCase{
             &.{ "-nG", bre_interval },
         .rg_args = &.{ "-n", "a{2}" },
     },
+    .{
+        .name = "BRE repeated stars quantify the preceding atom",
+        .zigrep_args = &.{ "-n", "-G", "^a**$" },
+        .grep_args = &.{ "-nG", "^a**$" },
+        .rg_args = &.{ "-n", "^a*$" },
+    },
     .{ .name = "BRE treats backslash d as d", .zigrep_args = &.{ "-n", "-G", "\\d" }, .grep_args = &.{ "-nG", "\\d" }, .rg_args = &.{ "-n", "-F", "d" } },
     .{ .name = "BRE treats backslash D as D", .zigrep_args = &.{ "-n", "-G", "-i", "\\D" }, .grep_args = &.{ "-nGi", "\\D" }, .rg_args = &.{ "-n", "-i", "-F", "D" } },
     .{ .name = "fixed string -F metacharacters", .zigrep_args = &.{ "-n", "-F", "a.*b" }, .grep_args = &.{ "-nF", "a.*b" }, .rg_args = &.{ "-n", "-F", "a.*b" } },

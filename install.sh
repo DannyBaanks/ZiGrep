@@ -4,7 +4,6 @@
 set -e
 
 REPO="DannyBaanks/ZiGrep"
-VERSION="latest"
 
 echo "⚡ Installing ZiGrep..."
 
@@ -49,22 +48,21 @@ DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${TAR_NAME}"
 
 INSTALLED=0
 
-if command -v curl >/dev/null 2>&1; then
-    FETCH_CMD="curl -sSfL"
-elif command -v wget >/dev/null 2>&1; then
-    FETCH_CMD="wget -qO-"
-else
-    FETCH_CMD=""
-fi
-
-if [ -n "$FETCH_CMD" ]; then
-    echo "⬇️  Downloading precompiled static binary ($TARGET_ARCH)..."
-    if curl -sSfL "$DOWNLOAD_URL" -o "$TMP_DIR/$TAR_NAME" 2>/dev/null; then
-        tar -xzf "$TMP_DIR/$TAR_NAME" -C "$TMP_DIR"
-        cp "$TMP_DIR/zigrep" "$INSTALL_DIR/zigrep"
-        chmod +x "$INSTALL_DIR/zigrep"
-        INSTALLED=1
+download() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -sSfL "$1" -o "$2"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$2" "$1"
+    else
+        return 1
     fi
+}
+
+echo "⬇️  Downloading precompiled static binary ($TARGET_ARCH)..."
+if download "$DOWNLOAD_URL" "$TMP_DIR/$TAR_NAME"; then
+    tar -xzf "$TMP_DIR/$TAR_NAME" -C "$TMP_DIR" zigrep
+    install -m 755 "$TMP_DIR/zigrep" "$INSTALL_DIR/zigrep"
+    INSTALLED=1
 fi
 
 # Fallback: Build from source if binary download is unavailable and zig is installed
@@ -72,9 +70,8 @@ if [ "$INSTALLED" -eq 0 ]; then
     if command -v zig >/dev/null 2>&1; then
         echo "⚙️  Precompiled asset not found or offline. Building from source with Zig..."
         git clone --depth 1 "https://github.com/${REPO}.git" "$TMP_DIR/repo" >/dev/null 2>&1
-        (cd "$TMP_DIR/repo" && zig build -Doptimize=ReleaseFast >/dev/null 2>&1)
-        cp "$TMP_DIR/repo/zig-out/bin/zigrep" "$INSTALL_DIR/zigrep"
-        chmod +x "$INSTALL_DIR/zigrep"
+        (cd "$TMP_DIR/repo" && zig build cli -Doptimize=ReleaseFast >/dev/null 2>&1)
+        install -m 755 "$TMP_DIR/repo/zig-out/bin/zigrep" "$INSTALL_DIR/zigrep"
         strip "$INSTALL_DIR/zigrep" 2>/dev/null || true
         INSTALLED=1
     else

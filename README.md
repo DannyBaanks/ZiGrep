@@ -16,7 +16,7 @@ JSON output designed for programmatic consumers such as coding agents.
   Correctness is checked in CI against GNU grep and ripgrep. The benchmarks below
   are Linux-only and make no claim about Windows performance.
 
-The latest release is `v0.3.3`. The `main` branch is `0.6.0-dev`.
+**[Download v0.6.1](https://github.com/DannyBaanks/ZiGrep/releases/tag/v0.6.1)** · [Changes since v0.3.3](https://github.com/DannyBaanks/ZiGrep/compare/v0.3.3...v0.6.1) · [Guía en español](GUIA.md)
 
 ```sh
 zigrep "Searcher" src/                  # literal search over a tree
@@ -25,6 +25,28 @@ zigrep -i "ñandú" docs/                 # Unicode simple case folding
 zigrep --sort "pattern" .               # deterministic, GNU grep traversal order
 zigrep --json "pattern" src/            # JSONL events (schema zgrep/1)
 ```
+
+## Upgrading from v0.3.3
+
+| Feature | v0.3.3 | v0.6.1 |
+|---|---|---|
+| Case-insensitive search | ASCII and Latin-1 literals | Unicode 17 simple folding for literals and literal regex atoms. Smart case (`-S`) recognizes Unicode capitals. |
+| File selection | `--include`, `--exclude`, `--exclude-from` | Adds `-g` and `--glob`. The last matching file rule wins across these options. |
+| Lookaround and backreferences | Unavailable | [Optional PCRE2 build](#optional-pcre2-support) with `-P`. The downloadable binaries use the native engine. |
+| UTF-16 input | Supplementary characters could disappear | Surrogate pairs decode correctly. Malformed sequences produce `U+FFFD`. |
+
+Try these searches after upgrading.
+
+```sh
+printf 'Σ σ ς\n' | zigrep -Fio 'σ'             # prints all three forms on separate lines
+zigrep -n -g '*.zig' -g '!vendor/' 'TODO' .  # skip vendor directories
+zigrep --exclude='*.zig' --include='main.zig' -F 'pub fn main' .
+```
+
+Check scripts that mix inclusion and exclusion rules. Put exceptions last.
+A directory excluded by `-g '!vendor/'` is never traversed, so a later file
+rule cannot recover a file inside it. For file-only exclusions, use `--exclude`.
+Each search root is evaluated separately. With no path, ZiGrep reads stdin.
 
 ## Installation
 
@@ -55,19 +77,30 @@ irm https://raw.githubusercontent.com/DannyBaanks/ZiGrep/main/install.ps1 | iex
   including the current session. Restart the terminal so new shells pick it up.
 - The Windows release targets baseline `x86_64-windows` (SSE2), so it runs on any
   x86_64 CPU.
-- To pin a version, run
-  `irm https://raw.githubusercontent.com/DannyBaanks/ZiGrep/v0.3.3/install.ps1 | iex`,
-  or `install.ps1 -Version 0.3.3`. The URL on `main` installs whatever `main`
-  contains at that moment.
+
+The installer defaults to the latest release. To pin both the script and the
+binary to v0.6.1, pass the version explicitly.
+
+```powershell
+irm https://raw.githubusercontent.com/DannyBaanks/ZiGrep/v0.6.1/install.ps1 -OutFile install.ps1
+.\install.ps1 -Version 0.6.1
+zigrep --version
+```
 
 ### Release artifacts
 
 | Artifact | Platform |
 |---|---|
-| `zigrep-linux-x86_64.tar.gz` | Linux x86_64 (static, stripped) |
-| `zigrep-linux-aarch64.tar.gz` | Linux ARM64 (static, stripped) |
-| `zigrep-windows-x86_64.zip` | Windows x86_64 (`zigrep.exe`, `zgrep.exe`, `install.ps1`) |
-| `SHA256SUMS.txt` | Checksums for the three archives |
+| [`zigrep-linux-x86_64.tar.gz`](https://github.com/DannyBaanks/ZiGrep/releases/download/v0.6.1/zigrep-linux-x86_64.tar.gz) | Linux x86_64 (static, stripped) |
+| [`zigrep-linux-aarch64.tar.gz`](https://github.com/DannyBaanks/ZiGrep/releases/download/v0.6.1/zigrep-linux-aarch64.tar.gz) | Linux ARM64 (static, stripped) |
+| [`zigrep-windows-x86_64.zip`](https://github.com/DannyBaanks/ZiGrep/releases/download/v0.6.1/zigrep-windows-x86_64.zip) | Windows x86_64 (`zigrep.exe`, `zgrep.exe`, `install.ps1`) |
+| [`SHA256SUMS.txt`](https://github.com/DannyBaanks/ZiGrep/releases/download/v0.6.1/SHA256SUMS.txt) | Checksums for the three archives |
+
+Run `zigrep --version` to check the installation. The expected output is
+`zgrep 0.6.1`. On Linux, verify a downloaded archive before extracting it.
+For example, with the x86_64 archive and checksum file in the same directory, run
+`sha256sum --check --ignore-missing SHA256SUMS.txt` and look for
+`zigrep-linux-x86_64.tar.gz: OK`.
 
 To make your AI coding agents search with ZiGrep, see
 [level 3 of Usage](#level-3-for-ai-coding-agents).
@@ -178,7 +211,7 @@ Four differences from grep are worth knowing before they surprise you:
 
 Exit status: `0` a match was found, `1` no match, `2` error.
 
-### Level 2: what only ZiGrep does
+### Level 2: traversal and filtering
 
 These options have no grep equivalent. You never need them, but they explain
 how ZiGrep works and let you tune it.
@@ -239,6 +272,9 @@ The contracts, and what each option was measured to save or cost, are in
 [`GUIA.md`](GUIA.md) (sections 4k-4t) and in `evidence/agent-native/`.
 
 ## Performance
+
+The measurements below are historical. They predate v0.6.1 and do not
+measure the performance change from v0.3.3 to v0.6.1.
 
 These benchmarks were run on Linux x86_64 (Ubuntu 24.04, 12 hardware threads,
 NVMe). The timed builds included the `spinLoopHint`, zero-allocation path, 256 KB
@@ -331,12 +367,16 @@ rejected. Measured on a 6-core, 12-thread Ryzen 5:
 - **Text handling.** Native `-i` uses Unicode 17 default simple case folding
   for UTF-8 literals and literal regex atoms. For example, `Σ` matches `ς`
   and `ß` matches `ẞ`. Folding neither expands `ß` into `ss` nor normalizes
-  accents. `-S` detects Unicode uppercase letters. Original byte offsets are
-  preserved. Native character classes, word boundaries and `.` still operate
+  accents. `-S` detects Unicode uppercase letters. Case folding preserves the
+  byte offsets of the searched text. Native character classes, word boundaries
+  and `.` still operate
   on bytes. Use `-P` for Unicode classes such as `\p{L}`. The tables in
   `src/unicode_data.zig` include the Unicode license and can be regenerated
   with `python3 scripts/gen_casefold.py`. UTF-16 LE/BE files with a byte order
-  mark are decoded, and `--encoding` overrides detection.
+  mark are decoded to UTF-8. Malformed UTF-16 sequences become `U+FFFD`
+  so text on either side cannot form a spurious match. For UTF-16 input,
+  `-b` and JSON offsets refer to the decoded UTF-8 bytes, excluding the BOM.
+  Use `--encoding=none` to disable decoding.
 - **I/O.** Workers reuse 256 KB buffers and memory-map only files above 256 KB.
   `--io-engine=auto` makes the first read of a probed file a
   `preadv2(RWF_NOWAIT)` probe and switches to `io_uring` when the tree is not in
@@ -388,7 +428,9 @@ There are three fuzzers:
 The history of past verification campaigns, the bugs they found and the Windows
 release notes are in [`VERIFICATION.md`](VERIFICATION.md).
 
-### The five bugs of the `v0.3.3` Windows re-audit
+<details>
+<summary>Historical Windows verification for v0.3.3</summary>
+
 
 `v0.3.3` is the `v0.3.2` plus five bugs found by re-auditing the 66 new
 upstream commits **on native Windows** (not by reading the diff). All five
@@ -418,6 +460,8 @@ agree with GNU grep and differ from ripgrep, 87 have all three different
 (regex dialect), 47 differ only in the exit code, 28 are cases where both
 reference engines abort on a pattern zgrep accepts, and **0** are cases
 where zgrep alone differs while both references agree on the same set.
+
+</details>
 
 ## License
 
