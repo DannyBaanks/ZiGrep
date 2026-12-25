@@ -131,7 +131,7 @@ const usage =
     \\  -C, --context=NUM print NUM lines of context around a match
     \\  -H                print the file name with each result
     \\  -h                do not print the file name with each result
-    \\  -a                treat binary files as text
+    \\  -a, --text        treat binary files as text
     \\  -Z, -0, --null    print a NUL after each file name
     \\  -o, --only-matching
     \\                    print only the matched part of each line
@@ -3902,6 +3902,18 @@ test "parseArgs: -S, -t/-T/--type-list, --binary-files, --exclude-from, --max-de
         const a = [_][:0]const u8{ "zgrep", "--binary-files=text", "pat" };
         _ = try parseArgs(alloc, &a, &o);
         try std.testing.expectEqual(BinaryFiles.text, o.binary_files);
+    }
+    {
+        var o: Options = .{};
+        const a = [_][:0]const u8{ "zgrep", "-a", "pat" };
+        _ = try parseArgs(alloc, &a, &o);
+        try std.testing.expect(o.binary);
+    }
+    {
+        var o: Options = .{};
+        const a = [_][:0]const u8{ "zgrep", "--text", "pat" };
+        _ = try parseArgs(alloc, &a, &o);
+        try std.testing.expect(o.binary);
     }
     {
         var o: Options = .{};
